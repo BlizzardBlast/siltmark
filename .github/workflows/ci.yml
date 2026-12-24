@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  ci:
+    name: Windows (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Dependency hygiene check
+        shell: pwsh
+        run: |
+          $tree = cargo tree --locked | Out-String
+          foreach ($banned in @("windows-sys", "jwalk", "tokio", "ctrlc", "tempfile")) {
+            if ($tree -match "(?m)\b$([regex]::Escape($banned)) v") {
+              throw "Forbidden dependency detected in cargo tree: $banned"
+            }
+          }
+          $dups = cargo tree -d --locked | Out-String
+          $winGroups = [regex]::Matches($dups, "(?m)^(windows(?:-[a-z0-9_-]+)?) v") |
+            ForEach-Object { $_.Groups[1].Value } |
+            Group-Object |
+            Where-Object { $_.Count -gt 1 }
+          if ($winGroups) {
+            throw "Duplicate windows* crate versions detected:`n$dups"
+          }
+          Write-Host "Dependency hygiene check passed."
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: CLI smoke test
+        shell: pwsh
+        run: |
+          $jsonText = cargo run -p siltmark-cli --locked -- scan . --json
+          if ($LASTEXITCODE -ne 0) {
+            throw "siltmark scan . --json exited with code $LASTEXITCODE"
+          }
+          $report = $jsonText | ConvertFrom-Json
+          if ($report.schema_version -ne 1) {
+            throw "Expected schema_version=1, got $($report.schema_version)"
+          }
+          if ($report.artifacts.Count -lt 1 -or -not $report.artifacts[0].self_excluded) {
+            throw "Expected running binary's own target/ artifact to be marked self_excluded=true"
+          }
+          Write-Host "CLI smoke test passed."
