@@ -56,6 +56,8 @@ pub enum ScanError {
     },
     #[error("path canonicalization failed for '{path}': {message}")]
     Canonicalize { path: PathBuf, message: String },
+    #[error("NTFS volume read failed for '{path}': {message}")]
+    VolumeRead { path: PathBuf, message: String },
     #[error("directory enumeration failed for '{path}': {source}")]
     ReadDir {
         path: PathBuf,

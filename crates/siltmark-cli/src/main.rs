@@ -10,11 +10,12 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use siltmark_core::{
-    CancellationToken, DetectorRegistry, NoopProgressSink, PathCanonicalizer, ScanRequest,
-    SystemDenyList, VolumeScanner,
+    CancellationToken, DetectorRegistry, NoopProgressSink, PathCanonicalizer, ScanError,
+    ScanRequest, SystemDenyList, VolumeScanner,
 };
 use siltmark_ntfs::{
-    FsActivityReader, WalkDirScanner, Win32PathCanonicalizer, install_ctrlc_handler,
+    FsActivityReader, MftVolumeScanner, WalkDirScanner, Win32PathCanonicalizer,
+    install_ctrlc_handler, win32,
 };
 
 use crate::cli::{Cli, Command, ScanArgs};
@@ -46,10 +47,10 @@ fn main() -> ExitCode {
 }
 
 fn run_scan(args: &ScanArgs) -> ExitCode {
-    if args.mft {
+    if args.mft && !win32::is_process_elevated() {
         let _ = writeln!(
             io::stderr(),
-            "error: --mft raw $MFT scanning requires elevation and is planned for Phase 2"
+            "error: --mft requires Administrator privileges"
         );
         return determine_exit_code(ExitContext {
             elevation_required: true,
@@ -62,7 +63,10 @@ fn run_scan(args: &ScanArgs) -> ExitCode {
         let _ = writeln!(io::stderr(), "warning: {err}");
     }
 
-    let roots = if args.paths.is_empty() {
+    let roots = if args.mft {
+        // In MFT mode, omitted paths auto-discover fixed local NTFS volumes.
+        args.paths.clone()
+    } else if args.paths.is_empty() {
         vec![PathBuf::from(".")]
     } else {
         args.paths.clone()
@@ -73,20 +77,41 @@ fn run_scan(args: &ScanArgs) -> ExitCode {
         ecosystems: args.ecosystem.clone(),
         min_size_bytes: args.min_size.unwrap_or(0),
         min_age_days: args.min_age,
-        use_mft: false,
+        use_mft: args.mft,
     };
 
     let deny_list = build_deny_list();
-    let scanner = WalkDirScanner;
-    let snapshot = match scanner.scan(
-        &request,
-        &DetectorRegistry::built_in(),
-        &deny_list,
-        &FsActivityReader,
-        &cancel,
-        &NoopProgressSink,
-    ) {
+    let scan_result = if args.mft {
+        MftVolumeScanner.scan(
+            &request,
+            &DetectorRegistry::built_in(),
+            &deny_list,
+            &FsActivityReader,
+            &cancel,
+            &NoopProgressSink,
+        )
+    } else {
+        WalkDirScanner.scan(
+            &request,
+            &DetectorRegistry::built_in(),
+            &deny_list,
+            &FsActivityReader,
+            &cancel,
+            &NoopProgressSink,
+        )
+    };
+    let snapshot = match scan_result {
         Ok(s) => s,
+        Err(ScanError::ElevationRequired) => {
+            let _ = writeln!(
+                io::stderr(),
+                "error: --mft requires Administrator privileges"
+            );
+            return determine_exit_code(ExitContext {
+                elevation_required: true,
+                ..ExitContext::default()
+            });
+        }
         Err(err) => {
             let _ = writeln!(io::stderr(), "error: {err}");
             return determine_exit_code(ExitContext {

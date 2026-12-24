@@ -26,7 +26,7 @@ pub struct ScanArgs {
     /// Directories to scan (defaults to '.' in walk mode)
     pub paths: Vec<PathBuf>,
 
-    /// Use elevated raw $MFT scanning (Phase 2)
+    /// Use elevated raw $MFT scanning (requires Administrator)
     #[arg(long)]
     pub mft: bool,
 

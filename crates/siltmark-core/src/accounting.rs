@@ -1,6 +1,10 @@
 use std::collections::HashSet;
 
+use crate::traits::CanonicalRootInfo;
 use crate::types::{ArtifactMatch, FileIdentity, SizeMetrics};
+
+/// `(identity, logical_bytes, allocated_bytes)` for a file whose `link_count > 1`.
+pub type SharedFileEntry = (FileIdentity, u64, u64);
 
 /// Tracks seen `(VolumeIdentity, FileId)` entries to deduplicate hardlinked byte totals (`INV-08`).
 #[derive(Debug, Default)]
@@ -49,6 +53,86 @@ impl HardlinkLedger {
         }
         true
     }
+}
+
+/// Aggregates per-artifact [`SizeMetrics`] into a deduplicated volume/scan total (`INV-08`).
+#[derive(Debug, Default)]
+pub struct GlobalSizeAggregator {
+    seen_shared: HashSet<FileIdentity>,
+    total: SizeMetrics,
+}
+
+impl GlobalSizeAggregator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fold one accepted artifact and its `link_count > 1` entries into the running total.
+    ///
+    /// Shared hardlinks observed in multiple artifacts contribute their logical, allocated, and
+    /// `shared_hardlink_bytes` exactly once to the global total. Each `FileIdentity` must appear
+    /// at most once in `shared_files` (as produced when pushing only on
+    /// `HardlinkLedger::record_file(...) == true`).
+    pub fn fold_artifact(
+        &mut self,
+        artifact_sizes: &SizeMetrics,
+        shared_files: &[SharedFileEntry],
+    ) {
+        let mut artifact_shared_logical = 0u64;
+        for (identity, logical, allocated) in shared_files {
+            artifact_shared_logical = artifact_shared_logical.saturating_add(*logical);
+            if self.seen_shared.insert(*identity) {
+                self.total.logical_bytes = self.total.logical_bytes.saturating_add(*logical);
+                self.total.allocated_bytes = self.total.allocated_bytes.saturating_add(*allocated);
+                self.total.shared_hardlink_bytes =
+                    self.total.shared_hardlink_bytes.saturating_add(*allocated);
+            }
+        }
+        let unique_logical = artifact_sizes
+            .logical_bytes
+            .saturating_sub(artifact_shared_logical);
+        self.total.logical_bytes = self.total.logical_bytes.saturating_add(unique_logical);
+        self.total.allocated_bytes = self
+            .total
+            .allocated_bytes
+            .saturating_add(artifact_sizes.unique_allocated_bytes);
+        self.total.unique_allocated_bytes = self
+            .total
+            .unique_allocated_bytes
+            .saturating_add(artifact_sizes.unique_allocated_bytes);
+        self.total.file_count = self
+            .total
+            .file_count
+            .saturating_add(artifact_sizes.file_count);
+        self.total.hardlinked_file_count = self
+            .total
+            .hardlinked_file_count
+            .saturating_add(artifact_sizes.hardlinked_file_count);
+    }
+
+    pub fn into_total(self) -> SizeMetrics {
+        self.total
+    }
+}
+
+/// Deduplicate and collapse overlapping scan roots (shallowest root wins).
+pub fn collapse_overlapping_roots(mut roots: Vec<CanonicalRootInfo>) -> Vec<CanonicalRootInfo> {
+    roots.sort_by(|a, b| {
+        a.path
+            .depth()
+            .cmp(&b.path.depth())
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let mut accepted: Vec<CanonicalRootInfo> = Vec::with_capacity(roots.len());
+    for root in roots {
+        let covered = accepted
+            .iter()
+            .any(|existing| root.path.starts_with_component_ci(&existing.path));
+        if !covered {
+            accepted.push(root);
+        }
+    }
+    accepted
 }
 
 /// Apply the outer-wins rule: discard any artifact strictly nested inside an already-accepted

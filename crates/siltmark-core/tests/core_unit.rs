@@ -3,10 +3,11 @@ use std::ffi::OsStr;
 use std::time::{Duration, SystemTime};
 
 use siltmark_core::{
-    ActionKind, ActionPlanner, ActivityRecord, ActivitySource, ArtifactMatch, CompressionAlgorithm,
-    DetectorRegistry, DirContext, DormancyBand, DormancyScorer, Ecosystem, FileId, FileIdentity,
-    HardlinkLedger, PlanPolicy, PurgeMode, ScanSnapshot, SizeMetrics, SkipReason, SystemDenyList,
-    VerbatimPath, VolumeIdentity, rollup_outer_wins,
+    ActionKind, ActionPlanner, ActivityRecord, ActivitySource, ArtifactMatch, CanonicalRootInfo,
+    CompressionAlgorithm, DetectorRegistry, DirContext, DormancyBand, DormancyScorer, Ecosystem,
+    FileId, FileIdentity, GlobalSizeAggregator, HardlinkLedger, PlanPolicy, PurgeMode,
+    ScanSnapshot, SizeMetrics, SkipReason, SystemDenyList, VerbatimPath, VolumeIdentity,
+    collapse_overlapping_roots, rollup_outer_wins,
 };
 
 type DetectorCase<'a> = (
@@ -585,4 +586,108 @@ fn deny_list_is_system_denied_allows_dot_git_component() {
     assert!(deny.is_denied(&vp(r"\\?\C:\dev\repo\.git")));
     assert!(!deny.is_system_denied(&vp(r"\\?\C:\dev\repo\.git")));
     assert!(deny.is_system_denied(&vp(r"\\?\C:\Windows\System32")));
+}
+
+#[test]
+fn detector_registry_identifies_relevant_markers() {
+    let reg = DetectorRegistry::built_in();
+    for marker in [
+        "Cargo.toml",
+        "package.json",
+        "pyproject.toml",
+        "pyvenv.cfg",
+        "App.CSPROJ",
+        "Lib.fsproj",
+        "Old.vbproj",
+        "pom.xml",
+        "build.gradle.kts",
+        "classes",
+        "CMakeLists.txt",
+        "CMakeCache.txt",
+        "pubspec.yaml",
+        ".dart_tool",
+        "flutter_assets",
+        "build.zig",
+    ] {
+        assert!(reg.is_relevant_marker(marker), "expected marker: {marker}");
+    }
+    for unrelated in ["main.rs", "index.js", "README.md", ".csproj", "notes.txt"] {
+        assert!(
+            !reg.is_relevant_marker(unrelated),
+            "unexpected marker: {unrelated}"
+        );
+    }
+}
+
+#[test]
+fn global_size_aggregator_deduplicates_same_and_cross_artifact_hardlinks() {
+    let vol = VolumeIdentity(7);
+    let shared_cross = FileIdentity {
+        volume: vol,
+        file_id: FileId(100),
+    };
+    let shared_same = FileIdentity {
+        volume: vol,
+        file_id: FileId(200),
+    };
+    let unique_a = FileIdentity {
+        volume: vol,
+        file_id: FileId(300),
+    };
+    let unique_b = FileIdentity {
+        volume: vol,
+        file_id: FileId(400),
+    };
+
+    // Artifact A: unique_a (4 KiB), shared_cross (16 KiB), shared_same x2 (8 KiB logical/alloc)
+    let mut ledger_a = HardlinkLedger::new();
+    let mut sizes_a = SizeMetrics::default();
+    let mut shared_a = Vec::new();
+    assert!(ledger_a.record_file(&mut sizes_a, unique_a, 3_000, 4_096, 1));
+    if ledger_a.record_file(&mut sizes_a, shared_cross, 15_000, 16_384, 2) {
+        shared_a.push((shared_cross, 15_000, 16_384));
+    }
+    if ledger_a.record_file(&mut sizes_a, shared_same, 7_000, 8_192, 2) {
+        shared_a.push((shared_same, 7_000, 8_192));
+    }
+    assert!(!ledger_a.record_file(&mut sizes_a, shared_same, 7_000, 8_192, 2));
+
+    // Artifact B: unique_b (4 KiB), shared_cross (16 KiB)
+    let mut ledger_b = HardlinkLedger::new();
+    let mut sizes_b = SizeMetrics::default();
+    let mut shared_b = Vec::new();
+    assert!(ledger_b.record_file(&mut sizes_b, unique_b, 2_000, 4_096, 1));
+    if ledger_b.record_file(&mut sizes_b, shared_cross, 15_000, 16_384, 2) {
+        shared_b.push((shared_cross, 15_000, 16_384));
+    }
+
+    let mut agg = GlobalSizeAggregator::new();
+    agg.fold_artifact(&sizes_a, &shared_a);
+    agg.fold_artifact(&sizes_b, &shared_b);
+    let total = agg.into_total();
+
+    assert_eq!(total.file_count, 6);
+    assert_eq!(total.hardlinked_file_count, 4);
+    assert_eq!(total.logical_bytes, 3_000 + 2_000 + 15_000 + 7_000);
+    assert_eq!(total.unique_allocated_bytes, 4_096 + 4_096);
+    assert_eq!(total.shared_hardlink_bytes, 16_384 + 8_192);
+    assert_eq!(total.allocated_bytes, 4_096 + 4_096 + 16_384 + 8_192);
+}
+
+#[test]
+fn collapse_overlapping_roots_keeps_shallowest_and_distinct() {
+    let mk = |p: &str| CanonicalRootInfo {
+        path: vp(p),
+        volume: VolumeIdentity(1),
+        filesystem: "NTFS".to_owned(),
+        cluster_size_bytes: 4096,
+    };
+    let collapsed = collapse_overlapping_roots(vec![
+        mk(r"\\?\C:\dev\app\sub"),
+        mk(r"\\?\C:\DEV\APP"),
+        mk(r"\\?\C:\dev\app2"),
+        mk(r"\\?\C:\dev\app"),
+    ]);
+    let paths: Vec<String> = collapsed.iter().map(|r| r.path.to_string()).collect();
+    assert_eq!(paths, vec![r"C:\DEV\APP", r"C:\dev\app2"]);
 }
