@@ -85,7 +85,7 @@ fn cli_mft_flag_respects_elevation_gate() {
         assert_ne!(out.status.code(), Some(4), "stderr: {stderr}");
         assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
         assert!(
-            stderr.to_ascii_lowercase().contains("denied"),
+            stderr.contains("INV-02") && stderr.contains("forbidden by safety deny list"),
             "expected denied-root error, got stderr: {stderr}"
         );
     } else {
