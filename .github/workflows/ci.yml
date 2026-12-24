@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  ci:
+    name: Windows (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Dependency hygiene check
+        shell: pwsh
+        run: |
+          $tree = cargo tree --locked | Out-String
+          foreach ($banned in @("windows-sys", "jwalk", "tokio", "ctrlc", "tempfile")) {
+            if ($tree -match "(?m)\b$([regex]::Escape($banned)) v") {
+              throw "Forbidden dependency detected in cargo tree: $banned"
+            }
+          }
+          $dups = cargo tree -d --locked | Out-String
+          $windowsMatches = [regex]::Matches($dups, "(?m)^windows v")
+          if ($windowsMatches.Count -gt 1) {
+            throw "Duplicate windows crate versions detected:`n$dups"
+          }
+          Write-Host "Dependency hygiene check passed."
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+      - name: CLI smoke test
+        shell: pwsh
+        run: |
+          $jsonText = cargo run -p siltmark-cli --locked -- scan . --json
+          if ($LASTEXITCODE -ne 0) {
+            throw "siltmark scan . --json exited with code $LASTEXITCODE"
+          }
+          $report = $jsonText | ConvertFrom-Json
+          if ($report.schema_version -ne 1) {
+            throw "Expected schema_version=1, got $($report.schema_version)"
+          }
+          if ($report.artifacts.Count -lt 1 -or -not $report.artifacts[0].self_excluded) {
+            throw "Expected running binary's own target/ artifact to be marked self_excluded=true"
+          }
+          Write-Host "CLI smoke test passed."
