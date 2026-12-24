@@ -420,3 +420,70 @@ fn ignores_unc_gitdir_in_untrusted_dot_git_file() {
         siltmark_core::ActivitySource::GitMetadata
     );
 }
+
+#[test]
+fn accepts_direct_cli_root_over_260_chars() {
+    let tmp = TestTempDir::new("direct_long");
+    let seg = "a_very_long_directory_segment_name_1234567890";
+    let mut deep = tmp.path().to_path_buf();
+    for _ in 0..6 {
+        deep = deep.join(seg);
+    }
+    assert!(deep.to_string_lossy().len() > 260);
+    let verbatim_deep = PathBuf::from(format!(r"\\?\{}", deep.display()));
+    fs::create_dir_all(verbatim_deep.join("target/debug")).unwrap();
+    fs::write(
+        verbatim_deep.join("Cargo.toml"),
+        b"[package]\nname=\"dl\"\n",
+    )
+    .unwrap();
+    fs::write(verbatim_deep.join("target/debug/dl.bin"), vec![2u8; 8192]).unwrap();
+
+    // Pass non-verbatim >260-char path directly as CLI root.
+    let snap = run_scan(&deep, &CancellationToken::new());
+    assert_eq!(snap.artifacts.len(), 1);
+    assert_eq!(snap.artifacts[0].ecosystem, Ecosystem::Rust);
+    assert_eq!(snap.artifacts[0].sizes.logical_bytes, 8192);
+}
+
+#[test]
+fn reads_relative_git_worktree_metadata() {
+    use std::time::Duration;
+
+    let tmp = TestTempDir::new("rel_worktree");
+    let r = tmp.path();
+    let git_index = r.join("repo_git/worktrees/wt1/index");
+    write_file(&git_index, b"fresh");
+
+    let wt = r.join("wt1");
+    write_file(&wt.join("Cargo.toml"), b"[package]\nname=\"wt\"\n");
+    write_file(&wt.join("target/debug/wt.exe"), &vec![5u8; 8192]);
+    let dot_git = wt.join(".git");
+    write_file(&dot_git, b"gitdir: ../repo_git/worktrees/wt1\n");
+
+    // Backdate `.git`, `Cargo.toml`, and artifact file by 60 days while `worktrees/wt1/index` is fresh.
+    let old_time = SystemTime::now() - Duration::from_secs(60 * 86_400);
+    for p in [
+        &dot_git,
+        &wt.join("Cargo.toml"),
+        &wt.join("target/debug/wt.exe"),
+    ] {
+        fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+    }
+
+    let snap = run_scan(&wt, &CancellationToken::new());
+    assert_eq!(snap.artifacts.len(), 1);
+    assert_eq!(
+        snap.artifacts[0].dormancy_band,
+        siltmark_core::DormancyBand::Active
+    );
+    assert_eq!(
+        snap.artifacts[0].activity_source,
+        siltmark_core::ActivitySource::GitMetadata
+    );
+}

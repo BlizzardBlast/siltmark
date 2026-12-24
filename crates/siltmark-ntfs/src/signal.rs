@@ -18,7 +18,9 @@ extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
 
 /// Install a lightweight Win32 `SetConsoleCtrlHandler` hook that sets `token` on Ctrl-C / Ctrl-Break.
 pub fn install_ctrlc_handler(token: CancellationToken) -> Result<(), ScanError> {
-    let _ = CANCEL_TOKEN.set(token);
+    if CANCEL_TOKEN.set(token).is_err() {
+        return Ok(());
+    }
     #[allow(unsafe_code)]
     // SAFETY: `console_ctrl_handler` is a valid `extern "system"` callback matching `PHANDLER_ROUTINE`.
     unsafe { SetConsoleCtrlHandler(Some(console_ctrl_handler), true) }

@@ -329,10 +329,32 @@ fn query_cluster_size(root: &VerbatimPath) -> u64 {
     }
 }
 
+fn ensure_verbatim_for_create_file(full: Vec<u16>) -> Vec<u16> {
+    let is_local_drive = full.len() >= 3
+        && full
+            .first()
+            .and_then(|c| u8::try_from(*c).ok())
+            .is_some_and(|b| b.is_ascii_alphabetic())
+        && full.get(1) == Some(&u16::from(b':'))
+        && full.get(2) == Some(&u16::from(b'\\'));
+    if !is_local_drive {
+        return full;
+    }
+    let mut out = Vec::with_capacity(full.len() + 4);
+    out.extend_from_slice(&[
+        u16::from(b'\\'),
+        u16::from(b'\\'),
+        u16::from(b'?'),
+        u16::from(b'\\'),
+    ]);
+    out.extend_from_slice(&full);
+    out
+}
+
 /// Canonicalize a directory root using a pinned handle (`INV-03`, `INV-04`, `INV-06`, `INV-09`).
 /// Rejects reparse-point roots cleanly.
 pub fn canonicalize_dir_root(path: &Path) -> Result<CanonicalRootInfo, ScanError> {
-    let full = full_path_name_wide(path)?;
+    let full = ensure_verbatim_for_create_file(full_path_name_wide(path)?);
     #[allow(unsafe_code)]
     // SAFETY: `full` is null-terminated; opens metadata-only handle without traversing reparse points.
     let raw = unsafe {
@@ -389,7 +411,7 @@ pub fn canonicalize_dir_root(path: &Path) -> Result<CanonicalRootInfo, ScanError
 
 /// Canonicalize a file path (for example `current_exe()`) via a pinned handle.
 pub fn canonicalize_file_path(path: &Path) -> Result<VerbatimPath, ScanError> {
-    let full = full_path_name_wide(path)?;
+    let full = ensure_verbatim_for_create_file(full_path_name_wide(path)?);
     #[allow(unsafe_code)]
     // SAFETY: `full` is null-terminated; opens metadata-only handle.
     let raw = unsafe {

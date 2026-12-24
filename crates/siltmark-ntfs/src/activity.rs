@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Read;
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::time::SystemTime;
@@ -132,6 +133,7 @@ fn read_git_mtime(dir: &VerbatimPath, deny_list: &SystemDenyList) -> Option<Syst
             &["logs", "HEAD"][..],
             &["HEAD"][..],
             &["FETCH_HEAD"][..],
+            &["packed-refs"][..],
         ] {
             if let Some(ts) = join_mtime(&git_path, rel) {
                 update_max(&mut latest, ts);
@@ -160,7 +162,9 @@ fn read_git_mtime(dir: &VerbatimPath, deny_list: &SystemDenyList) -> Option<Syst
                     let resolved = if target.is_absolute() {
                         target.to_path_buf()
                     } else {
-                        dir.as_path().join(target)
+                        // Strip `\\?\` so `GetFullPathNameW` resolves relative `..` and `/` segments.
+                        let dos_base = OsString::from_wide(dir.as_wide().get(4..).unwrap_or(&[]));
+                        Path::new(&dos_base).join(target)
                     };
                     if let Ok(info) = win32::canonicalize_dir_root(&resolved)
                         && !deny_list.is_system_denied(&info.path)

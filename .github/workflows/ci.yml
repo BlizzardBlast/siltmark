@@ -51,9 +51,12 @@ jobs:
             }
           }
           $dups = cargo tree -d --locked | Out-String
-          $windowsMatches = [regex]::Matches($dups, "(?m)^windows v")
-          if ($windowsMatches.Count -gt 1) {
-            throw "Duplicate windows crate versions detected:`n$dups"
+          $winGroups = [regex]::Matches($dups, "(?m)^(windows(?:-[a-z0-9_-]+)?) v") |
+            ForEach-Object { $_.Groups[1].Value } |
+            Group-Object |
+            Where-Object { $_.Count -gt 1 }
+          if ($winGroups) {
+            throw "Duplicate windows* crate versions detected:`n$dups"
           }
           Write-Host "Dependency hygiene check passed."
 
