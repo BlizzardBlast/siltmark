@@ -1,0 +1,104 @@
+# Siltmark — Architecture
+
+## 1. Workspace Layout (SOLID & Dependency Inversion)
+
+`siltmark` is a 4-crate Cargo workspace (`edition = "2024"`, `rust-version = "1.88"`, `resolver = "3"`). `siltmark-cli` is the sole composition root.
+
+```text
+siltmark/
+├── Cargo.toml                  # Workspace root, strict lints, lean profiles
+├── rust-toolchain.toml         # Stable x86_64-pc-windows-msvc
+├── clippy.toml                 # Test-only allowances for unwrap/expect/indexing
+├── docs/                       # Phase 0 specifications & ADRs
+└── crates/
+    ├── siltmark-core/          # #![forbid(unsafe_code)] Pure domain, traits, detectors, scorer, planner
+    ├── siltmark-ntfs/          # #![deny(unsafe_code)]   Win32 walker, canonicalizer, activity reader, Ctrl-C
+    ├── siltmark-wof/           # #![deny(unsafe_code)]   WOF FSCTL compaction & purge backends (Phase 3)
+    └── siltmark-cli/           # #![forbid(unsafe_code)] clap CLI, JSON/table output, TUI (Phase 4)
+```
+
+```mermaid
+flowchart TD
+    CLI["siltmark-cli (#![forbid(unsafe_code)])<br/>Composition root, clap, JSON/table, TUI"]
+    CORE["siltmark-core (#![forbid(unsafe_code)])<br/>Domain types, traits, detectors, deny list, planner"]
+    NTFS["siltmark-ntfs (#![deny(unsafe_code)])<br/>WalkDirScanner, FsActivityReader, MFT/USN (Phase 2)"]
+    WOF["siltmark-wof (#![deny(unsafe_code)])<br/>WofCompactionBackend, Win32PurgeBackend (Phase 3)"]
+
+    CLI --> CORE
+    CLI --> NTFS
+    CLI --> WOF
+    NTFS --> CORE
+    WOF --> CORE
+```
+
+---
+
+## 2. Core Trait Boundaries (`siltmark-core::traits`)
+
+| Trait | Responsibility | SOLID Role |
+| :--- | :--- | :--- |
+| `PathCanonicalizer` | Resolves CLI roots to canonical `VerbatimPath` + `VolumeIdentity` + filesystem name, rejecting reparse roots | DIP boundary for Win32 path resolution |
+| `VolumeScanner` | Streams/prunes directories using injected `&DetectorRegistry`, `&SystemDenyList`, `&CancellationToken`, `&dyn ProgressSink` into `ScanSnapshot` | OCP/DIP for `WalkDirScanner` (Phase 1) and `MftVolumeScanner` (Phase 2) |
+| `ActivityReader` | Resolves project-level last-active timestamp and `ActivitySource` into `ActivityMap` | DIP for `FsActivityReader` (Phase 1) and `UsnActivityReader` (Phase 2) |
+| `ArtifactDetector` | `id()`, `ecosystem()`, `match_dir(&DirContext)` inside deterministic `DetectorRegistry` | OCP for built-in ecosystem rules |
+| `CompactionInspector` | Read-only `inspect(&VerbatimPath)` | ISP split so read-only callers never receive mutators |
+| `CompactionBackend: CompactionInspector` | `compact(...)`, `decompress(...)` | Phase 3 WOF FSCTL implementation |
+| `PurgeBackend` | `purge_dir(...)` supporting `Trash` and `Permanent` | Phase 3 Recycle Bin / bottom-up Win32 deleter |
+| `ProgressSink` | `Send + Sync` batched/atomic progress reporting (CLI stderr, TUI channel, no-op test sink) | Decouples UI from I/O |
+
+---
+
+## 3. Memory, Concurrency & Handle Hygiene
+
+- **No Async Runtime:** Synchronous OS threads + `rayon`. No `tokio`, no `crossbeam`, no deprecated `jwalk`.
+- **Streaming & Early Pruning:** `VolumeScanner::scan` never buffers every file on a volume into RAM. Denied trees, reparse-point directories, and cloud directories are pruned before recursion. `DetectorRegistry::could_match_dir_name` avoids enumerating children of unrelated directories, and cached `child_entries` prevent any directory from being enumerated twice. Overlapping CLI roots are collapsed before spawning, and direct artifact CLI roots (e.g., `siltmark scan ./target`) are supported.
+- **Standard Library RAII Handles:** File and directory handles use `std::os::windows::io::OwnedHandle` after validating `!handle.is_invalid() && !handle.0.is_null()`. `FindFirstFileExW` search handles use a small RAII `FindHandle` calling `FindClose` on drop.
+- **Zero Duplicate Win32 Crates:** Both `siltmark-ntfs` and `siltmark-wof` use `windows = "0.62"` with minimal explicit features matching `ntfs-reader = "0.6.0"` (Phase 2). No `windows-sys`, `ctrlc`, or `tempfile`.
+- **Lean `target/` Hygiene:**
+  - `debug = "line-tables-only"`, dependency `debug = false` and `opt-level = 1`
+  - `siltmark-core` depends only on `thiserror` (JSON DTOs live in `siltmark-cli`)
+  - `clap` uses `default-features = false` with only required features
+  - `criterion` and `ratatui` are deferred to Phases 5 and 4 respectively
+
+---
+
+## 4. Dormancy Signal Design
+
+### Phase 1: `FsActivityReader`
+For each matched artifact's `project_root`:
+1. **Git metadata (`ActivitySource::GitMetadata`):**
+   - Checks `root/.git`, and if absent walks up at most 3 non-system-denied ancestor directories to support monorepo subpackages.
+   - If `.git` is a directory: inspect mtimes of `.git/index`, `.git/logs/HEAD`, `.git/HEAD`, and `.git/FETCH_HEAD` (`.git/HEAD` alone stays stale during normal commits on the same branch).
+   - If `.git` is a file (git worktree / submodule): cap reads to 4 KiB, reject UNC (`\\` / `//`) `gitdir:` targets, canonicalize non-reparse `gitdir:` targets, and verify `!deny_list.is_system_denied(...)`.
+2. **Sibling manifests & bounded source scan (`ActivitySource::SourceMtime`):**
+   - Shallow walk of `project_root` (depth `<= 2`, max `64` files), skipping `.git`, reparse points, and known artifact directories.
+3. **Recency combination:** Returns `max(GitMetadata, SourceMtime)` (preferring `GitMetadata` on ties) so uncommitted WIP edits in `src/` always keep a project classified as `Active`.
+4. **Fallback (`ActivitySource::ArtifactMtime`):** Maximum observed mtime within the artifact subtree.
+5. **Future-timestamp clamping:** Timestamps later than `now` are clamped to `0d` (`DormancyBand::Active`) to prevent clock-skew underflow.
+
+### Phase 2: `UsnActivityReader` (Planned)
+- Filters USN Change Journal records to developer content/lifecycle reasons only:
+  - `USN_REASON_DATA_OVERWRITE`
+  - `USN_REASON_DATA_EXTEND`
+  - `USN_REASON_DATA_TRUNCATION`
+  - `USN_REASON_FILE_CREATE`
+  - `USN_REASON_RENAME_NEW_NAME`
+- Explicitly excludes `USN_REASON_COMPRESSION_CHANGE`, `USN_REASON_REPARSE_POINT_CHANGE`, and `USN_REASON_BASIC_INFO_CHANGE` so running `siltmark compact` never resets a project's dormancy to `0d`.
+
+---
+
+## 5. Pure Action Planning
+
+`ActionPlanner::plan(&ScanSnapshot, &PlanPolicy) -> ActionPlan` lives in `siltmark-core` with zero I/O side effects:
+- Excludes `self_excluded` artifacts from `compact` and `purge`.
+- Excludes `Unknown` dormancy artifacts whenever `min_age_days` is specified (unless explicitly opted in).
+- Dry-run outputs are generated purely from `ActionPlan` without instantiating any mutating backend.
+
+---
+
+## 6. Roadmap
+- **Phase 1 (`v0.1`):** Workspace scaffold, tightened Phase 0 docs, `siltmark-core`, `siltmark-ntfs` (`WalkDirScanner` + `FsActivityReader` + Ctrl-C), `siltmark-wof` stub, `siltmark-cli scan` (table + JSON v1).
+- **Phase 2 (`v0.2`):** `MftVolumeScanner` (`ntfs-reader::MftScan` + `DefaultPathCache`), `UsnActivityReader`, flat-NTFS image tests (L2), elevated parity tests (L4).
+- **Phase 3 (`v0.3`):** `siltmark-wof` handle-pinned `FSCTL_*_EXTERNAL_BACKING`, RAII read-only guard, `IFileOperation` Recycle Bin + bottom-up permanent deleter, CLI `compact`, `decompress`, `purge`, `inspect`.
+- **Phase 4 (`v0.4`):** `ratatui` + `crossterm` TUI (`siltmark ui`), user config loader (`%APPDATA%\siltmark\config.toml`), `docs/CLI_REFERENCE.md`.
+- **Phase 5 (`v1.0`):** Soak/chaos testing, `docs/BENCHMARKS.md`, release packaging, `README.md` polish.

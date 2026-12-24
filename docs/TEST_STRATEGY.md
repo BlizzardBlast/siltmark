@@ -1,0 +1,23 @@
+# Siltmark — Test Strategy
+
+## 1. Testing Pyramid
+
+| Level | Scope | Elevation | Runs In |
+| :--- | :--- | :--- | :--- |
+| **L1 — Unit** | `siltmark-core` pure domain logic: `VerbatimPath`, `SystemDenyList`, `HardlinkLedger`, `rollup_outer_wins`, all 8 ecosystem detectors + false-positive guards + tie-breakers, `DormancyScorer` (including future-timestamp clamping), `SkipReason::is_partial_failure`, `ActionPlanner` | None | Phase 1 (`cargo test --workspace`) |
+| **L2 — Synthetic Image** | Flat NTFS volume image parsing via `ntfs-reader` (`MftScan` + `DefaultPathCache` + `Journal`) | None | Phase 2 |
+| **L3 — Temp-Dir Integration** | Real Windows NTFS filesystem tests via self-contained RAII `TestTempDir` (no `tempfile` crate): all 8 ecosystems, `> 260`-char paths (`INV-09`), real NTFS junctions (`mklink /J`, `INV-04`), real NTFS hardlinks (`std::fs::hard_link`, `INV-08`), nested vs monorepo rollup, pre-cancelled `CancellationToken`, and compiled CLI binary JSON/exit-code tests | None | Phase 1 (`cargo test --workspace`) |
+| **L4 — Elevated Parity & WOF** | Live NTFS `$MFT` vs `WalkDirScanner` parity, USN reason-flag filtering after WOF compaction, WOF round-trip (`compact` → verify byte reduction & file hash → `decompress` → verify expansion), `READONLY` RAII restoration, locked-file Exit Code `3` | Administrator | Phases 2–3 |
+
+---
+
+## 2. Phase 1 Verification Gate (No Admin Required)
+
+All commands must pass cleanly:
+
+1. `cargo fmt --all -- --check`
+2. `cargo clippy --workspace --all-targets -- -D warnings`
+3. `cargo test --workspace`
+4. `cargo tree -d` — confirm zero duplicate Win32 crates; no `windows-sys`, `jwalk`, `crossbeam`, `tokio`, `ctrlc`, or `tempfile`
+5. Verify `target/` directory size remains lean and report total size
+6. Smoke test: `cargo run -p siltmark-cli -- scan . --json` — valid JSON `schema_version: 1` with `self_excluded: true` on Siltmark's own `target/`
