@@ -148,10 +148,8 @@ fn is_protected_users_appdata(rel: &[u16]) -> bool {
         eq_ascii_ci_str(leaf, "Microsoft")
             || eq_ascii_ci_str(leaf, "Packages")
             || eq_ascii_ci_str(leaf, "Programs")
-    } else if eq_ascii_ci_str(scope, "Roaming") {
-        eq_ascii_ci_str(leaf, "Microsoft")
     } else {
-        false
+        eq_ascii_ci_str(scope, "Roaming") && eq_ascii_ci_str(leaf, "Microsoft")
     }
 }
 

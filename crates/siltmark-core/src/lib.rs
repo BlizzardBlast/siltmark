@@ -10,7 +10,10 @@ pub mod planner;
 pub mod traits;
 pub mod types;
 
-pub use accounting::{HardlinkLedger, rollup_outer_wins};
+pub use accounting::{
+    GlobalSizeAggregator, HardlinkLedger, SharedFileEntry, collapse_overlapping_roots,
+    rollup_outer_wins,
+};
 pub use deny_list::SystemDenyList;
 pub use detector::{ArtifactDetector, DetectorHit, DetectorRegistry, DirContext};
 pub use dormancy::{ActivityMap, ActivityRecord, DormancyScorer, DormancyThresholds};

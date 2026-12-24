@@ -17,19 +17,78 @@ pub struct ExitContext {
     pub partial_failure: bool,
 }
 
+/// Compute numeric exit code enforcing precedence: `2 > 4 > 130 > 1 > 3 > 0`.
+const fn exit_code_num(ctx: ExitContext) -> u8 {
+    if ctx.invalid_args {
+        EXIT_INVALID_ARGS
+    } else if ctx.elevation_required {
+        EXIT_ELEVATION_REQUIRED
+    } else if ctx.cancelled {
+        EXIT_INTERRUPTED
+    } else if ctx.fatal {
+        EXIT_FATAL
+    } else if ctx.partial_failure {
+        EXIT_PARTIAL
+    } else {
+        EXIT_SUCCESS
+    }
+}
+
 /// Compute process exit code enforcing precedence: `2 > 4 > 130 > 1 > 3 > 0`.
 pub fn determine_exit_code(ctx: ExitContext) -> ExitCode {
-    if ctx.invalid_args {
-        ExitCode::from(EXIT_INVALID_ARGS)
-    } else if ctx.elevation_required {
-        ExitCode::from(EXIT_ELEVATION_REQUIRED)
-    } else if ctx.cancelled {
-        ExitCode::from(EXIT_INTERRUPTED)
-    } else if ctx.fatal {
-        ExitCode::from(EXIT_FATAL)
-    } else if ctx.partial_failure {
-        ExitCode::from(EXIT_PARTIAL)
-    } else {
-        ExitCode::from(EXIT_SUCCESS)
+    ExitCode::from(exit_code_num(ctx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_code_precedence_matches_contract() {
+        assert_eq!(exit_code_num(ExitContext::default()), EXIT_SUCCESS);
+        assert_eq!(
+            exit_code_num(ExitContext {
+                partial_failure: true,
+                ..ExitContext::default()
+            }),
+            EXIT_PARTIAL
+        );
+        assert_eq!(
+            exit_code_num(ExitContext {
+                fatal: true,
+                partial_failure: true,
+                ..ExitContext::default()
+            }),
+            EXIT_FATAL
+        );
+        assert_eq!(
+            exit_code_num(ExitContext {
+                cancelled: true,
+                fatal: true,
+                partial_failure: true,
+                ..ExitContext::default()
+            }),
+            EXIT_INTERRUPTED
+        );
+        assert_eq!(
+            exit_code_num(ExitContext {
+                elevation_required: true,
+                cancelled: true,
+                fatal: true,
+                partial_failure: true,
+                ..ExitContext::default()
+            }),
+            EXIT_ELEVATION_REQUIRED
+        );
+        assert_eq!(
+            exit_code_num(ExitContext {
+                invalid_args: true,
+                elevation_required: true,
+                cancelled: true,
+                fatal: true,
+                partial_failure: true,
+            }),
+            EXIT_INVALID_ARGS
+        );
     }
 }

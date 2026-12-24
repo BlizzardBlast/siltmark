@@ -69,10 +69,35 @@ fn cli_invalid_args_exit_two() {
 }
 
 #[test]
-fn cli_mft_flag_exits_four() {
-    let out = Command::new(env!("CARGO_BIN_EXE_siltmark"))
-        .args(["scan", "--mft"])
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(4));
+fn cli_mft_flag_respects_elevation_gate() {
+    if siltmark_ntfs::win32::is_process_elevated() {
+        // On elevated runners (e.g., GitHub Actions `windows-latest`), verify `--mft` bypasses
+        // the exit-4 privilege gate and enforces `INV-02` denied-root protection without scanning
+        // the host `$MFT`.
+        let system_root = std::env::var_os("SystemRoot")
+            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        let out = Command::new(env!("CARGO_BIN_EXE_siltmark"))
+            .args(["scan", "--mft"])
+            .arg(&system_root)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_ne!(out.status.code(), Some(4), "stderr: {stderr}");
+        assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+        assert!(
+            stderr.contains("INV-02") && stderr.contains("forbidden by safety deny list"),
+            "expected denied-root error, got stderr: {stderr}"
+        );
+    } else {
+        let out = Command::new(env!("CARGO_BIN_EXE_siltmark"))
+            .args(["scan", "--mft"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(4), "stderr: {stderr}");
+        assert!(
+            stderr.contains("Administrator"),
+            "expected Administrator error, got stderr: {stderr}"
+        );
+    }
 }

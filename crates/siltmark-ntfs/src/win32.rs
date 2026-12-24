@@ -3,7 +3,7 @@ use std::io;
 use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use siltmark_core::{
@@ -14,6 +14,7 @@ use windows::Win32::Foundation::{
     ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE, FILETIME, GetLastError,
     HANDLE, INVALID_HANDLE_VALUE,
 };
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE,
     FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
@@ -22,14 +23,18 @@ use windows::Win32::Storage::FileSystem::{
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
     FIND_FIRST_EX_LARGE_FETCH, FileAttributeTagInfo, FileCompressionInfo, FileIdInfo,
     FileStandardInfo, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
-    FindNextFileW, GetDiskFreeSpaceW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    GetFullPathNameW, GetVolumeInformationByHandleW, OPEN_EXISTING, VOLUME_NAME_DOS,
-    WIN32_FIND_DATAW,
+    FindNextFileW, GetDiskFreeSpaceW, GetDriveTypeW, GetFileInformationByHandleEx,
+    GetFinalPathNameByHandleW, GetFullPathNameW, GetLogicalDriveStringsW,
+    GetVolumeInformationByHandleW, OPEN_EXISTING, VOLUME_NAME_DOS, WIN32_FIND_DATAW,
 };
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::PCWSTR;
 
 /// Windows Overlay Filter (`WOF`) reparse point tag (`winnt.h`).
-const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
+pub const IO_REPARSE_TAG_WOF: u32 = 0x8000_0017;
+
+/// Win32 `DRIVE_FIXED` return value from `GetDriveTypeW`.
+const DRIVE_FIXED: u32 = 3;
 
 /// Windows cloud-files reparse tags (`IO_REPARSE_TAG_CLOUD`..=`IO_REPARSE_TAG_CLOUD_F`).
 const IO_REPARSE_TAG_CLOUD_BASE: u32 = 0x9000_001A;
@@ -553,7 +558,8 @@ pub fn inspect_file_pinned(
 
     let attr_tag = query_attr_tag(&handle).map_err(|_| SkipReason::IoError)?;
     let attrs = attr_tag.FileAttributes;
-    if is_cloud_placeholder(attrs) {
+    if is_cloud_placeholder(attrs) || (is_reparse_point(attrs) && is_cloud_tag(attr_tag.ReparseTag))
+    {
         return Err(SkipReason::CloudPlaceholder);
     }
     if is_reparse_point(attrs) && !is_wof_tag(attr_tag.ReparseTag) {
@@ -601,6 +607,80 @@ pub fn inspect_file_pinned(
     })
 }
 
+/// Returns `true` if the current process token is elevated (Administrator).
+pub fn is_process_elevated() -> bool {
+    let mut raw_token = HANDLE::default();
+    #[allow(unsafe_code)]
+    // SAFETY: `GetCurrentProcess` returns a pseudo-handle; `raw_token` receives the opened token.
+    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut raw_token) };
+    if opened.is_err() {
+        return false;
+    }
+    let Some(token) = owned_from_raw(raw_token) else {
+        return false;
+    };
+    let mut elevation = TOKEN_ELEVATION::default();
+    let mut return_len = 0u32;
+    let size = u32::try_from(size_of::<TOKEN_ELEVATION>()).unwrap_or(0);
+    #[allow(unsafe_code)]
+    // SAFETY: `token` is a live `OwnedHandle`; `elevation` and `return_len` are writable stack locals.
+    let ok = unsafe {
+        GetTokenInformation(
+            HANDLE(token.as_raw_handle()),
+            TokenElevation,
+            Some(std::ptr::from_mut(&mut elevation).cast()),
+            size,
+            &raw mut return_len,
+        )
+    };
+    ok.is_ok() && elevation.TokenIsElevated != 0
+}
+
+/// Enumerate fixed local NTFS drive roots (e.g., `C:\`, `D:\`).
+pub fn list_fixed_ntfs_roots() -> Vec<PathBuf> {
+    let mut buf = vec![0u16; 256];
+    #[allow(unsafe_code)]
+    // SAFETY: `buf` is writable UTF-16 storage passed to `GetLogicalDriveStringsW`.
+    let mut len = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) };
+    if len == 0 {
+        return Vec::new();
+    }
+    if len as usize > buf.len() {
+        buf.resize(len as usize + 1, 0);
+        #[allow(unsafe_code)]
+        // SAFETY: `buf` is resized to hold the required length plus null terminator.
+        let retry_len = unsafe { GetLogicalDriveStringsW(Some(&mut buf)) };
+        if retry_len == 0 || retry_len as usize > buf.len() {
+            return Vec::new();
+        }
+        len = retry_len;
+    }
+    let actual_len = len as usize;
+    let mut roots = Vec::new();
+    for entry in buf
+        .get(..actual_len)
+        .unwrap_or(&[])
+        .split(|c| *c == 0)
+        .filter(|s| !s.is_empty())
+    {
+        let mut wide = entry.to_vec();
+        wide.push(0);
+        #[allow(unsafe_code)]
+        // SAFETY: `wide` is null-terminated.
+        let drive_type = unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) };
+        if drive_type != DRIVE_FIXED {
+            continue;
+        }
+        let path = PathBuf::from(OsString::from_wide(entry));
+        if let Ok(info) = canonicalize_dir_root(&path)
+            && info.filesystem.eq_ignore_ascii_case("NTFS")
+        {
+            roots.push(path);
+        }
+    }
+    roots
+}
+
 /// Convert Win32 `FILETIME` to `SystemTime`, returning `None` for zero/pre-epoch values.
 pub fn filetime_to_system_time(ft: FILETIME) -> Option<SystemTime> {
     let ticks = (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
@@ -611,6 +691,17 @@ pub fn filetime_to_system_time(ft: FILETIME) -> Option<SystemTime> {
     let secs = unix_100ns / 10_000_000;
     let nanos = u32::try_from((unix_100ns % 10_000_000) * 100).unwrap_or(0);
     UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
+}
+
+/// Convert Unix epoch nanoseconds (clamping pre-epoch timestamps to `UNIX_EPOCH`) to `SystemTime`.
+pub(crate) fn unix_nanos_to_system_time(nanos: i128) -> Option<SystemTime> {
+    if nanos < 0 {
+        return Some(UNIX_EPOCH);
+    }
+    let nanos_u128 = nanos.cast_unsigned();
+    let secs = u64::try_from(nanos_u128 / 1_000_000_000).ok()?;
+    let subsec = u32::try_from(nanos_u128 % 1_000_000_000).ok()?;
+    UNIX_EPOCH.checked_add(Duration::new(secs, subsec))
 }
 
 #[cfg(test)]

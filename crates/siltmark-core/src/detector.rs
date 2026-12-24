@@ -62,6 +62,9 @@ pub trait ArtifactDetector: Send + Sync {
     fn ecosystem(&self) -> Ecosystem;
     /// Fast name-only prefilter so scanners skip enumerating children of unrelated directories.
     fn matches_dir_name(&self, dir_name: &str) -> bool;
+    /// Returns `true` if `name` is a sibling or internal marker referenced by this detector.
+    /// Allows `$MFT` scanners to retain only marker filenames in memory.
+    fn is_relevant_marker(&self, name: &str) -> bool;
     fn match_dir(&self, ctx: &DirContext<'_>) -> bool;
 }
 
@@ -104,6 +107,13 @@ impl DetectorRegistry {
         self.detectors
             .iter()
             .any(|detector| detector.matches_dir_name(dir_name))
+    }
+
+    /// Returns `true` if `name` is a sibling or internal marker used by any registered detector.
+    pub fn is_relevant_marker(&self, name: &str) -> bool {
+        self.detectors
+            .iter()
+            .any(|detector| detector.is_relevant_marker(name))
     }
 
     pub fn detect(&self, ctx: &DirContext<'_>) -> Option<DetectorHit> {
@@ -168,6 +178,9 @@ macro_rules! simple_sibling_detector {
             }
             fn matches_dir_name(&self, dir_name: &str) -> bool {
                 $dirs.iter().any(|d| dir_name.eq_ignore_ascii_case(d))
+            }
+            fn is_relevant_marker(&self, name: &str) -> bool {
+                $markers.iter().any(|m| name.eq_ignore_ascii_case(m))
             }
             fn match_dir(&self, ctx: &DirContext<'_>) -> bool {
                 self.matches_dir_name(ctx.dir_name) && ctx.has_any_sibling_ci($markers)
@@ -284,6 +297,10 @@ impl ArtifactDetector for PythonVenvDetector {
     fn matches_dir_name(&self, dir_name: &str) -> bool {
         dir_name.eq_ignore_ascii_case(".venv") || dir_name.eq_ignore_ascii_case("venv")
     }
+    fn is_relevant_marker(&self, name: &str) -> bool {
+        name.eq_ignore_ascii_case("pyvenv.cfg")
+            || PYTHON_MARKERS.iter().any(|m| name.eq_ignore_ascii_case(m))
+    }
     fn match_dir(&self, ctx: &DirContext<'_>) -> bool {
         self.matches_dir_name(ctx.dir_name)
             && ctx.has_any_sibling_ci(PYTHON_MARKERS)
@@ -301,6 +318,14 @@ impl ArtifactDetector for DotNetBinObjDetector {
     }
     fn matches_dir_name(&self, dir_name: &str) -> bool {
         dir_name.eq_ignore_ascii_case("bin") || dir_name.eq_ignore_ascii_case("obj")
+    }
+    fn is_relevant_marker(&self, name: &str) -> bool {
+        [".csproj", ".fsproj", ".vbproj"].iter().any(|ext| {
+            name.len() > ext.len()
+                && name
+                    .get(name.len() - ext.len()..)
+                    .is_some_and(|tail| tail.eq_ignore_ascii_case(ext))
+        })
     }
     fn match_dir(&self, ctx: &DirContext<'_>) -> bool {
         self.matches_dir_name(ctx.dir_name)
@@ -320,6 +345,13 @@ impl ArtifactDetector for JavaGradleBuildDetector {
     }
     fn matches_dir_name(&self, dir_name: &str) -> bool {
         dir_name.eq_ignore_ascii_case("build")
+    }
+    fn is_relevant_marker(&self, name: &str) -> bool {
+        name.eq_ignore_ascii_case("build.gradle")
+            || name.eq_ignore_ascii_case("build.gradle.kts")
+            || GRADLE_BUILD_MARKERS
+                .iter()
+                .any(|m| name.eq_ignore_ascii_case(m))
     }
     fn match_dir(&self, ctx: &DirContext<'_>) -> bool {
         self.matches_dir_name(ctx.dir_name)
@@ -343,6 +375,9 @@ impl ArtifactDetector for CppCmakeBuildDetector {
                 .get(..12)
                 .is_some_and(|head| head.eq_ignore_ascii_case("cmake-build-"))
     }
+    fn is_relevant_marker(&self, name: &str) -> bool {
+        name.eq_ignore_ascii_case("CMakeLists.txt") || name.eq_ignore_ascii_case("CMakeCache.txt")
+    }
     fn match_dir(&self, ctx: &DirContext<'_>) -> bool {
         self.matches_dir_name(ctx.dir_name)
             && ctx.has_sibling_ci("CMakeLists.txt")
@@ -360,6 +395,13 @@ impl ArtifactDetector for DartBuildDetector {
     }
     fn matches_dir_name(&self, dir_name: &str) -> bool {
         dir_name.eq_ignore_ascii_case("build")
+    }
+    fn is_relevant_marker(&self, name: &str) -> bool {
+        name.eq_ignore_ascii_case("pubspec.yaml")
+            || name.eq_ignore_ascii_case(".dart_tool")
+            || FLUTTER_BUILD_MARKERS
+                .iter()
+                .any(|m| name.eq_ignore_ascii_case(m))
     }
     fn match_dir(&self, ctx: &DirContext<'_>) -> bool {
         self.matches_dir_name(ctx.dir_name)

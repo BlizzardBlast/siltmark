@@ -21,7 +21,7 @@ siltmark/
 flowchart TD
     CLI["siltmark-cli (#![forbid(unsafe_code)])<br/>Composition root, clap, JSON/table, TUI"]
     CORE["siltmark-core (#![forbid(unsafe_code)])<br/>Domain types, traits, detectors, deny list, planner"]
-    NTFS["siltmark-ntfs (#![deny(unsafe_code)])<br/>WalkDirScanner, FsActivityReader, MFT/USN (Phase 2)"]
+    NTFS["siltmark-ntfs (#![deny(unsafe_code)])<br/>WalkDirScanner, FsActivityReader, MftVolumeScanner, UsnActivityReader"]
     WOF["siltmark-wof (#![deny(unsafe_code)])<br/>WofCompactionBackend, Win32PurgeBackend (Phase 3)"]
 
     CLI --> CORE
@@ -76,14 +76,22 @@ For each matched artifact's `project_root`:
 4. **Fallback (`ActivitySource::ArtifactMtime`):** Maximum observed mtime within the artifact subtree.
 5. **Future-timestamp clamping:** Timestamps later than `now` are clamped to `0d` (`DormancyBand::Active`) to prevent clock-skew underflow.
 
-### Phase 2: `UsnActivityReader` (Planned)
-- Filters USN Change Journal records to developer content/lifecycle reasons only:
-  - `USN_REASON_DATA_OVERWRITE`
-  - `USN_REASON_DATA_EXTEND`
-  - `USN_REASON_DATA_TRUNCATION`
-  - `USN_REASON_FILE_CREATE`
-  - `USN_REASON_RENAME_NEW_NAME`
-- Explicitly excludes `USN_REASON_COMPRESSION_CHANGE`, `USN_REASON_REPARSE_POINT_CHANGE`, and `USN_REASON_BASIC_INFO_CHANGE` so running `siltmark compact` never resets a project's dormancy to `0d`.
+### Phase 2: `MftVolumeScanner` & `UsnActivityReader` (Implemented)
+- **`MftVolumeScanner` (2-pass streaming over `ntfs-reader::MftScan`):**
+  - Keys directory topology, marker lists, blocked-directory sets, artifact lookup maps, and `DirParentIndex` by full **64-bit MFT file references** (`(sequence << 48) | record_num`) so freed-and-reused directory slots never misattribute stale child markers, files, or historical USN events.
+  - Pass A parses `$STANDARD_INFORMATION` / `$REPARSE_POINT` attributes only for directories and deduplicates marker names per parent reference.
+  - Pass B preserves per-link counts inside the same artifact (`file_count` / `hardlinked_file_count`) in parity with `WalkDirScanner`, while `HardlinkLedger` and `GlobalSizeAggregator` deduplicate bytes (`INV-08`).
+  - Always invokes the injected `ActivityReader` and layers live USN journal results on top (`max(UsnJournal, injected)`).
+  - **WOF vs non-WOF allocation sizing note:** `ntfs-reader 0.6` exposes WOF `WofCompressedData` named `$DATA` stream sizes directly, so WOF-compressed files report their compressed allocation accurately. Because `ntfs-reader` keeps `nonresident_header` crate-private, non-WOF NTFS-compressed or sparse files fall back to cluster-rounded stream `data_size` when scanned via raw `$MFT` (unlike `WalkDirScanner`, which queries `FileCompressionInfo`).
+- **`UsnActivityReader`:**
+  - Filters USN Change Journal records to developer content/lifecycle reasons only:
+    - `USN_REASON_DATA_OVERWRITE`
+    - `USN_REASON_DATA_EXTEND`
+    - `USN_REASON_DATA_TRUNCATION`
+    - `USN_REASON_FILE_CREATE`
+    - `USN_REASON_RENAME_NEW_NAME`
+  - Explicitly excludes `USN_REASON_COMPRESSION_CHANGE`, `USN_REASON_REPARSE_POINT_CHANGE`, `USN_REASON_BASIC_INFO_CHANGE`, `USN_REASON_SECURITY_CHANGE`, `USN_REASON_EA_CHANGE`, `USN_REASON_INDEXABLE_CHANGE`, and `USN_REASON_OBJECT_ID_CHANGE` so running `siltmark compact` never resets a project's dormancy to `0d`.
+  - Uses `DirParentIndex` (keyed by full 64-bit MFT references) built in Pass A of `MftVolumeScanner` to resolve USN `parent_id` values with zero `OpenFileById` syscalls, and merges `max(UsnJournal, FsActivityReader)` so wrapped/recreated journals never lose source/git recency.
 
 ---
 
@@ -98,7 +106,7 @@ For each matched artifact's `project_root`:
 
 ## 6. Roadmap
 - **Phase 1 (`v0.1`):** Workspace scaffold, tightened Phase 0 docs, `siltmark-core`, `siltmark-ntfs` (`WalkDirScanner` + `FsActivityReader` + Ctrl-C), `siltmark-wof` stub, `siltmark-cli scan` (table + JSON v1).
-- **Phase 2 (`v0.2`):** `MftVolumeScanner` (`ntfs-reader::MftScan` + `DefaultPathCache`), `UsnActivityReader`, flat-NTFS image tests (L2), elevated parity tests (L4).
+- **Phase 2 (`v0.2`):** `MftVolumeScanner` (`ntfs-reader::MftScan` + 64-bit reference-keyed `DirNode` + `DirParentIndex`), `UsnActivityReader`, flat-NTFS image tests (L2), elevated parity tests (L4).
 - **Phase 3 (`v0.3`):** `siltmark-wof` handle-pinned `FSCTL_*_EXTERNAL_BACKING`, RAII read-only guard, `IFileOperation` Recycle Bin + bottom-up permanent deleter, CLI `compact`, `decompress`, `purge`, `inspect`.
 - **Phase 4 (`v0.4`):** `ratatui` + `crossterm` TUI (`siltmark ui`), user config loader (`%APPDATA%\siltmark\config.toml`), `docs/CLI_REFERENCE.md`.
 - **Phase 5 (`v1.0`):** Soak/chaos testing, `docs/BENCHMARKS.md`, release packaging, `README.md` polish.

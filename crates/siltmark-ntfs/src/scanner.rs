@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::SystemTime;
 
@@ -6,14 +6,12 @@ use rayon::scope;
 use siltmark_core::{
     ActivityReader, ActivityRecord, ActivitySource, ArtifactGroup, ArtifactMatch,
     CancellationToken, CanonicalRootInfo, DetectorRegistry, DirContext, DormancyScorer,
-    FileIdentity, HardlinkLedger, ProgressEvent, ProgressSink, ScanError, ScanRequest,
-    ScanSnapshot, SizeMetrics, SkipReason, SystemDenyList, VerbatimPath, VolumeIdentity,
-    VolumeScanner, rollup_outer_wins,
+    FileIdentity, GlobalSizeAggregator, HardlinkLedger, ProgressEvent, ProgressSink, ScanError,
+    ScanRequest, ScanSnapshot, SharedFileEntry, SizeMetrics, SkipReason, SystemDenyList,
+    VerbatimPath, VolumeIdentity, VolumeScanner, collapse_overlapping_roots, rollup_outer_wins,
 };
 
 use crate::win32;
-
-type SharedFileEntry = (FileIdentity, u64, u64);
 
 /// Unprivileged parallel directory scanner built on `rayon::scope` + Win32 `FindFirstFileExW`
 /// (`FindExInfoBasic`, `FIND_FIRST_EX_LARGE_FETCH`).
@@ -72,21 +70,7 @@ impl VolumeScanner for WalkDirScanner {
         }
 
         // Deduplicate and collapse overlapping CLI roots (shallowest wins).
-        raw_roots.sort_by(|a, b| {
-            a.path
-                .depth()
-                .cmp(&b.path.depth())
-                .then_with(|| a.path.cmp(&b.path))
-        });
-        let mut canonical_roots: Vec<CanonicalRootInfo> = Vec::with_capacity(raw_roots.len());
-        for root in raw_roots {
-            let covered = canonical_roots
-                .iter()
-                .any(|existing| root.path.starts_with_component_ci(&existing.path));
-            if !covered {
-                canonical_roots.push(root);
-            }
-        }
+        let canonical_roots = collapse_overlapping_roots(raw_roots);
 
         let state = Mutex::new(SharedScanState::default());
 
@@ -133,8 +117,7 @@ impl VolumeScanner for WalkDirScanner {
         let now = SystemTime::now();
 
         let mut artifacts = Vec::new();
-        let mut total_sizes = SizeMetrics::default();
-        let mut global_shared_seen: HashSet<FileIdentity> = HashSet::new();
+        let mut aggregator = GlobalSizeAggregator::new();
         let mut skipped = final_state.skipped;
 
         for mut artifact in rolled {
@@ -176,40 +159,15 @@ impl VolumeScanner for WalkDirScanner {
                 .shared_files_by_artifact
                 .get(&artifact.path)
                 .map_or(&[][..], Vec::as_slice);
-            let mut artifact_shared_logical = 0u64;
-            for (identity, logical, allocated) in shared_list {
-                artifact_shared_logical = artifact_shared_logical.saturating_add(*logical);
-                if global_shared_seen.insert(*identity) {
-                    total_sizes.logical_bytes = total_sizes.logical_bytes.saturating_add(*logical);
-                    total_sizes.allocated_bytes =
-                        total_sizes.allocated_bytes.saturating_add(*allocated);
-                    total_sizes.shared_hardlink_bytes =
-                        total_sizes.shared_hardlink_bytes.saturating_add(*allocated);
-                }
-            }
-            let unique_logical = artifact
-                .sizes
-                .logical_bytes
-                .saturating_sub(artifact_shared_logical);
-            total_sizes.logical_bytes = total_sizes.logical_bytes.saturating_add(unique_logical);
-            total_sizes.allocated_bytes = total_sizes
-                .allocated_bytes
-                .saturating_add(artifact.sizes.unique_allocated_bytes);
-            total_sizes.unique_allocated_bytes = total_sizes
-                .unique_allocated_bytes
-                .saturating_add(artifact.sizes.unique_allocated_bytes);
-            total_sizes.file_count = total_sizes
-                .file_count
-                .saturating_add(artifact.sizes.file_count);
-            total_sizes.hardlinked_file_count = total_sizes
-                .hardlinked_file_count
-                .saturating_add(artifact.sizes.hardlinked_file_count);
+            aggregator.fold_artifact(&artifact.sizes, shared_list);
 
             for (reason, count) in &artifact.skipped {
                 *skipped.entry(*reason).or_insert(0) += *count;
             }
             artifacts.push(artifact);
         }
+
+        let total_sizes = aggregator.into_total();
 
         artifacts.sort_by(|a, b| {
             b.sizes
@@ -545,7 +503,10 @@ fn measure_artifact_subtree(
                 continue;
             }
 
-            if win32::is_cloud_placeholder(entry.attributes) {
+            if win32::is_cloud_placeholder(entry.attributes)
+                || (win32::is_reparse_point(entry.attributes)
+                    && win32::is_cloud_tag(entry.reparse_tag))
+            {
                 *skipped.entry(SkipReason::CloudPlaceholder).or_insert(0) += 1;
                 continue;
             }
