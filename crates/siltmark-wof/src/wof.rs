@@ -688,15 +688,8 @@ impl CompactionInspector for WofCompactionBackend {
         let Some(parent) = path.parent() else {
             return Err(CompactionError::Skipped(SkipReason::DeniedSystemPath));
         };
-        let handle = win32_fs::open_pinned(
-            path,
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            false,
-        )
-        .map_err(code_to_compaction_err)?;
-        let id = win32_fs::query_file_id(&handle).map_err(code_to_compaction_err)?;
-        let (_id, status) = self.inspect_file_scoped(path, &parent, id.volume)?;
+        let (approved_parent, expected_volume, _) = self.validate_target_dir(&parent, false)?;
+        let (_id, status) = self.inspect_file_scoped(path, &approved_parent, expected_volume)?;
         Ok(status)
     }
 }
@@ -712,21 +705,12 @@ impl CompactionBackend for WofCompactionBackend {
         let Some(parent) = path.parent() else {
             return Err(CompactionError::Skipped(SkipReason::DeniedSystemPath));
         };
-        let handle = win32_fs::open_pinned(
-            path,
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            false,
-        )
-        .map_err(code_to_compaction_err)?;
-        let id = win32_fs::query_file_id(&handle).map_err(code_to_compaction_err)?;
-        let cluster_size = win32_fs::query_cluster_size(path);
-        drop(handle);
-
+        let (approved_parent, expected_volume, cluster_size) =
+            self.validate_target_dir(&parent, true)?;
         self.compact_file_scoped(
             path,
-            &parent,
-            id.volume,
+            &approved_parent,
+            expected_volume,
             cluster_size,
             algo,
             recompress,
@@ -739,17 +723,8 @@ impl CompactionBackend for WofCompactionBackend {
         let Some(parent) = path.parent() else {
             return Err(CompactionError::Skipped(SkipReason::DeniedSystemPath));
         };
-        let handle = win32_fs::open_pinned(
-            path,
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            false,
-        )
-        .map_err(code_to_compaction_err)?;
-        let id = win32_fs::query_file_id(&handle).map_err(code_to_compaction_err)?;
-        drop(handle);
-
-        self.decompress_file_scoped(path, &parent, id.volume)?;
+        let (approved_parent, expected_volume, _) = self.validate_target_dir(&parent, true)?;
+        self.decompress_file_scoped(path, &approved_parent, expected_volume)?;
         self.inspect(path)
     }
 }
