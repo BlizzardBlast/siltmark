@@ -16,6 +16,7 @@ license = "MIT"
 [workspace.dependencies]
 siltmark-core = { path = "crates/siltmark-core" }
 siltmark-ntfs = { path = "crates/siltmark-ntfs" }
+siltmark-wof = { path = "crates/siltmark-wof" }
 
 thiserror = "2.0"
 ntfs-reader = "0.6"

@@ -26,7 +26,8 @@ pub use traits::{
     VolumeScanner,
 };
 pub use types::{
-    ActivitySource, ArtifactGroup, ArtifactMatch, CancellationToken, CompressionAlgorithm,
-    DormancyBand, Ecosystem, FileId, FileIdentity, ProgressEvent, ScanRequest, ScanSnapshot,
-    SizeMetrics, SkipReason, VolumeIdentity,
+    ActivitySource, ArtifactGroup, ArtifactMatch, CancellationToken, CompactionOutcome,
+    CompressionAlgorithm, DirInspectReport, DormancyBand, Ecosystem, FileId, FileIdentity,
+    ProgressEvent, PurgeOutcome, ScanRequest, ScanSnapshot, SizeMetrics, SkipReason,
+    VolumeIdentity,
 };
