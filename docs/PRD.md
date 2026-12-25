@@ -10,7 +10,7 @@
 **Siltmark** is a Windows-native Rust CLI/TUI tool for discovering, scoring, transparently compacting (via Windows Overlay Filter `WOF`), and safely purging developer build artifacts (`target/`, `node_modules/`, `.venv/`, `bin/`, `obj/`, `.next/`, etc.) on NTFS volumes.
 
 1. **Dual-Tier Discovery:**
-   - **Elevated `$MFT` Streaming (Phase 2):** Raw `$MFT` scan via `ntfs-reader::MftScan` + `DefaultPathCache` for sub-5-second full-drive discovery.
+   - **Elevated `$MFT` Streaming (Phase 2):** Raw `$MFT` scan via `ntfs-reader::MftScan` + 64-bit MFT file-reference-keyed `DirNode`/`DirParentIndex` for sub-5-second full-drive discovery.
    - **Unprivileged Fallback (Phase 1):** Lean parallel Win32 walker (`rayon::scope` + `FindFirstFileExW` with `FindExInfoBasic` and `FIND_FIRST_EX_LARGE_FETCH`) for scoped folder scans without elevation.
 2. **True Dormancy Scoring:**
    - Combines NTFS USN Change Journal write recency (Phase 2, elevated, filtered to developer write/create/rename reasons) with Git metadata (`.git/index`, `.git/logs/HEAD`, `.git/HEAD`, `.git/FETCH_HEAD`, and `.git` worktree files) plus sibling manifest/source timestamps instead of unreliable NTFS `LastAccessTime`.
@@ -43,12 +43,12 @@
 ## 3. CLI Contract
 
 ```text
-siltmark scan [PATH ...] [--mft] [--json] [--min-size 50MB] [--min-age 7d] [--ecosystem rust,node]
-siltmark inspect <DIR> [--json]
-siltmark compact [PATH ...] [--algo lzx|xpress16k|xpress8k|xpress4k] [--min-age 7d] [--apply] [--dry-run] [--threads N] [--recompress] [--include-hardlinks] [--json]
-siltmark decompress [PATH ...] [--apply] [--dry-run] [--threads N] [--json]
-siltmark purge [PATH ...] [--trash | --permanent] [--min-age 30d] [--apply] [--dry-run] [--json]
-siltmark ui [PATH ...] [--mft]
+siltmark [--config PATH] scan [PATH ...] [--mft] [--json] [--min-size 50MB] [--min-age 7d] [--ecosystem rust,node]
+siltmark [--config PATH] inspect <DIR> [--json]
+siltmark [--config PATH] compact [PATH ...] [--mft] [--algo lzx|xpress16k|xpress8k|xpress4k] [--min-size 50MB] [--min-age 7d] [--ecosystem rust,node] [--apply] [--dry-run] [--threads N] [--recompress] [--include-hardlinks] [--include-unknown-dormancy] [--json]
+siltmark [--config PATH] decompress [PATH ...] [--mft] [--min-size 50MB] [--min-age 7d] [--ecosystem rust,node] [--apply] [--dry-run] [--threads N] [--include-unknown-dormancy] [--json]
+siltmark [--config PATH] purge [PATH ...] [--mft] [--trash | --permanent] [--min-size 50MB] [--min-age 30d] [--ecosystem rust,node] [--apply] [--dry-run] [--include-unknown-dormancy] [--json]
+siltmark [--config PATH] ui [PATH ...] [--mft] [--min-size 50MB] [--min-age 7d] [--ecosystem rust,node] [--algo lzx|xpress16k|xpress8k|xpress4k] [--threads N]
 ```
 
 ### CLI Behavioral Rules

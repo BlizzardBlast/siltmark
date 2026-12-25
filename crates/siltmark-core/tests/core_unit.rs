@@ -534,7 +534,7 @@ fn action_planner_respects_self_exclusion_and_unknown_dormancy() {
             include_unknown_dormancy: false,
         },
     );
-    assert_eq!(compact_plan.actions[0].estimated_bytes, 8_192);
+    assert_eq!(compact_plan.actions[0].estimated_bytes, 4_096); // unique only when include_hardlinks=false!
 }
 
 #[test]
@@ -714,4 +714,153 @@ fn eq_ascii_ci_str_matches_ascii_and_unicode() {
     assert!(!eq_ascii_ci_str(&to_u16("AppData"), "appdatas"));
     assert!(eq_ascii_ci_str(&to_u16("Café"), "café"));
     assert!(!eq_ascii_ci_str(&to_u16("Café"), "cafe"));
+}
+
+#[test]
+fn deny_list_contains_denied_prefix_covers_volume_roots_and_users_appdata_ancestors() {
+    let deny = SystemDenyList::default_windows();
+    for ancestor in [
+        r"\\?\C:\",
+        r"\\?\D:\",
+        r"\\?\C:\Users",
+        r"\\?\C:\Users\alice",
+        r"\\?\C:\Users\alice\AppData",
+        r"\\?\C:\Users\alice\AppData\Local",
+        r"\\?\C:\Users\alice\AppData\Roaming",
+        r"\\?\c:\users\ALICE\appdata\local",
+    ] {
+        assert!(
+            deny.contains_denied_prefix(&vp(ancestor)),
+            "expected contains_denied_prefix=true for {ancestor}"
+        );
+    }
+    assert!(!deny.contains_denied_prefix(&vp(r"\\?\C:\Users\alice\projects")));
+    assert!(!deny.contains_denied_prefix(&vp(r"\\?\C:\Users\alice\AppData\LocalLow")));
+
+    let redirected = SystemDenyList::default_windows()
+        .with_protected_exact_roots([vp(r"\\?\D:\Profiles\alice")]);
+    assert!(redirected.contains_denied_prefix(&vp(r"\\?\D:\Profiles")));
+    assert!(!redirected.contains_denied_prefix(&vp(r"\\?\D:\Profiles\alice")));
+}
+
+#[test]
+fn deny_list_enforces_volume_relative_rules_on_folder_mount_points() {
+    let deny = SystemDenyList::default_windows().with_volume_mount_roots([vp(r"\\?\C:\mnt\volB")]);
+    assert!(deny.is_denied(&vp(r"\\?\C:\mnt\volB\Windows")));
+    assert!(deny.is_denied(&vp(r"\\?\C:\mnt\volB\$Recycle.Bin")));
+    assert!(deny.is_denied(&vp(r"\\?\C:\mnt\volB\Users\alice\AppData\Local\Microsoft")));
+    assert!(deny.is_forbidden_artifact_root(&vp(r"\\?\C:\mnt\volB")));
+    assert!(deny.contains_denied_prefix(&vp(r"\\?\C:\mnt\volB")));
+    assert!(deny.contains_denied_prefix(&vp(r"\\?\C:\mnt")));
+    assert!(deny.contains_denied_prefix(&vp(r"\\?\C:\mnt\volB\Users\alice\AppData")));
+    assert!(!deny.is_denied(&vp(r"\\?\C:\mnt\volB\dev\app\target")));
+    assert!(!deny.contains_denied_prefix(&vp(r"\\?\C:\mnt\volB\dev\app")));
+}
+
+#[test]
+fn collapse_overlapping_roots_preserves_nested_distinct_volume_mount_points() {
+    use siltmark_core::CanonicalRootInfo;
+    let collapsed = collapse_overlapping_roots(vec![
+        CanonicalRootInfo {
+            path: vp(r"\\?\C:\"),
+            volume: VolumeIdentity(1),
+            filesystem: "NTFS".to_owned(),
+            cluster_size_bytes: 4_096,
+        },
+        CanonicalRootInfo {
+            path: vp(r"\\?\C:\mnt\volB\projects"),
+            volume: VolumeIdentity(2),
+            filesystem: "NTFS".to_owned(),
+            cluster_size_bytes: 4_096,
+        },
+        CanonicalRootInfo {
+            path: vp(r"\\?\C:\dev\same_vol"),
+            volume: VolumeIdentity(1),
+            filesystem: "NTFS".to_owned(),
+            cluster_size_bytes: 4_096,
+        },
+    ]);
+    let paths: Vec<String> = collapsed.iter().map(|r| r.path.to_string()).collect();
+    assert_eq!(paths, vec![r"C:\", r"C:\mnt\volB\projects"]);
+}
+
+#[test]
+fn action_planner_compact_estimate_respects_include_hardlinks() {
+    let snapshot = ScanSnapshot {
+        artifacts: vec![ArtifactMatch {
+            detector_id: "js.node_modules",
+            ecosystem: Ecosystem::JsTs,
+            path: vp(r"\\?\C:\dev\app\node_modules"),
+            project_root: vp(r"\\?\C:\dev\app"),
+            sizes: SizeMetrics {
+                logical_bytes: 10_000,
+                allocated_bytes: 8_192,
+                unique_allocated_bytes: 2_048,
+                shared_hardlink_bytes: 6_144,
+                file_count: 3,
+                hardlinked_file_count: 2,
+            },
+            dormancy_band: DormancyBand::Dormant,
+            age_days: Some(45),
+            activity_source: ActivitySource::SourceMtime,
+            self_excluded: false,
+            skipped: BTreeMap::new(),
+        }],
+        ..ScanSnapshot::default()
+    };
+
+    let skip_hl = ActionPlanner::plan(
+        &snapshot,
+        &PlanPolicy {
+            action: ActionKind::Compact {
+                algo: CompressionAlgorithm::Lzx,
+                recompress: false,
+                include_hardlinks: false,
+            },
+            min_age_days: None,
+            include_unknown_dormancy: false,
+        },
+    );
+    assert_eq!(skip_hl.actions[0].estimated_bytes, 2_048);
+
+    let incl_hl = ActionPlanner::plan(
+        &snapshot,
+        &PlanPolicy {
+            action: ActionKind::Compact {
+                algo: CompressionAlgorithm::Lzx,
+                recompress: false,
+                include_hardlinks: true,
+            },
+            min_age_days: None,
+            include_unknown_dormancy: false,
+        },
+    );
+    assert_eq!(incl_hl.actions[0].estimated_bytes, 8_192);
+}
+
+#[test]
+fn global_size_aggregator_deduplicates_duplicate_shared_entries_in_single_call() {
+    let shared_id = FileIdentity {
+        volume: VolumeIdentity(7),
+        file_id: FileId(9),
+    };
+    let sizes = SizeMetrics {
+        logical_bytes: 10_000,
+        allocated_bytes: 8_192,
+        unique_allocated_bytes: 4_096,
+        shared_hardlink_bytes: 4_096,
+        file_count: 2,
+        hardlinked_file_count: 1,
+    };
+
+    let mut clean = GlobalSizeAggregator::new();
+    clean.fold_artifact(&sizes, &[(shared_id, 5_000, 4_096)]);
+
+    let mut duped = GlobalSizeAggregator::new();
+    duped.fold_artifact(
+        &sizes,
+        &[(shared_id, 5_000, 4_096), (shared_id, 5_000, 4_096)],
+    );
+
+    assert_eq!(duped.into_total(), clean.into_total());
 }

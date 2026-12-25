@@ -12,22 +12,23 @@ use siltmark_core::{
     VolumeIdentity,
 };
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_LOCK_VIOLATION, ERROR_NO_MORE_FILES,
-    ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE, FILETIME, HANDLE,
-    INVALID_HANDLE_VALUE,
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_LOCK_VIOLATION,
+    ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION,
+    ERROR_USER_MAPPED_FILE, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE,
     FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, FILE_ATTRIBUTE_TAG_INFO,
-    FILE_COMPRESSION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
-    FIND_FIRST_EX_LARGE_FETCH, FileAttributeTagInfo, FileCompressionInfo, FileIdInfo,
-    FileStandardInfo, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
-    FindNextFileW, GetDiskFreeSpaceW, GetDriveTypeW, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, GetFullPathNameW, GetLogicalDriveStringsW,
-    GetVolumeInformationByHandleW, OPEN_EXISTING, VOLUME_NAME_DOS, WIN32_FIND_DATAW,
+    FILE_COMPRESSION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_FLAGS_AND_ATTRIBUTES, FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO, FIND_FIRST_EX_LARGE_FETCH,
+    FileAttributeTagInfo, FileCompressionInfo, FileIdInfo, FileStandardInfo, FindClose,
+    FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW, GetDiskFreeSpaceW,
+    GetDriveTypeW, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetFullPathNameW,
+    GetLogicalDriveStringsW, GetVolumeInformationByHandleW, GetVolumeNameForVolumeMountPointW,
+    GetVolumePathNameW, OPEN_EXISTING, VOLUME_NAME_DOS, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::PCWSTR;
@@ -168,7 +169,17 @@ pub fn map_io_error_to_skip(err: &io::Error) -> Option<SkipReason> {
     }
 }
 
+pub fn is_sparse(attrs: u32) -> bool {
+    attrs & FILE_ATTRIBUTE_SPARSE_FILE.0 != 0
+}
+
 fn full_path_name_wide(path: &Path) -> Result<Vec<u16>, ScanError> {
+    if path.as_os_str().encode_wide().any(|u| u == 0) {
+        return Err(ScanError::InvalidPath {
+            path: path.to_path_buf(),
+            source: PathError::EmbeddedNul,
+        });
+    }
     let wide = to_wide_null(path.as_os_str());
     let mut buf = vec![0u16; 260];
     loop {
@@ -190,7 +201,7 @@ fn full_path_name_wide(path: &Path) -> Result<Vec<u16>, ScanError> {
     }
 }
 
-fn final_path_by_handle(handle: &OwnedHandle) -> Result<VerbatimPath, ScanError> {
+fn final_path_by_handle(handle: &OwnedHandle, orig_path: &Path) -> Result<VerbatimPath, ScanError> {
     let h = HANDLE(handle.as_raw_handle());
     let mut buf = vec![0u16; 260];
     loop {
@@ -199,7 +210,7 @@ fn final_path_by_handle(handle: &OwnedHandle) -> Result<VerbatimPath, ScanError>
         let needed = unsafe { GetFinalPathNameByHandleW(h, &mut buf, VOLUME_NAME_DOS) };
         if needed == 0 {
             return Err(ScanError::Canonicalize {
-                path: std::path::PathBuf::new(),
+                path: orig_path.to_path_buf(),
                 message: win32_last_error().to_string(),
             });
         }
@@ -313,9 +324,62 @@ fn query_volume_fs_name(handle: &OwnedHandle) -> io::Result<String> {
         .into_owned())
 }
 
+fn query_volume_mount_root(root: &VerbatimPath) -> Option<Vec<u16>> {
+    let dos_wide = to_wide_null(root.as_os_str());
+    let mut mount_buf = vec![0u16; dos_wide.len().max(260).saturating_add(4)];
+    #[allow(unsafe_code)]
+    // SAFETY: `dos_wide` is null-terminated; `mount_buf` is valid writable UTF-16 storage.
+    let ok = unsafe { GetVolumePathNameW(PCWSTR(dos_wide.as_ptr()), &mut mount_buf) };
+    if ok.is_err() {
+        return None;
+    }
+    let end = mount_buf.iter().position(|&c| c == 0)?;
+    if end == 0 {
+        return None;
+    }
+    mount_buf.truncate(end + 1);
+    Some(mount_buf)
+}
+
+/// Resolve the canonical volume mount root (`\\?\C:\` or `\\?\C:\mnt\volB`) for `root`.
+pub fn resolve_volume_mount_root(root: &VerbatimPath) -> Option<VerbatimPath> {
+    let wide = query_volume_mount_root(root)?;
+    let body = wide.strip_suffix(&[0]).unwrap_or(&wide);
+    let os = OsString::from_wide(body);
+    VerbatimPath::from_verbatim_os(&os).ok()
+}
+
+/// Resolve the Win32 volume device path (`\\?\Volume{GUID}`) for a canonical local path,
+/// supporting NTFS volumes mounted at folder mount points with no drive letter.
+pub fn resolve_volume_device_path(root: &VerbatimPath) -> Option<String> {
+    let mount_root = query_volume_mount_root(root)?;
+    let mut guid_buf = [0u16; 64];
+    #[allow(unsafe_code)]
+    // SAFETY: `mount_root` is null-terminated; `guid_buf` is valid writable UTF-16 storage.
+    let ok =
+        unsafe { GetVolumeNameForVolumeMountPointW(PCWSTR(mount_root.as_ptr()), &mut guid_buf) };
+    if ok.is_err() {
+        return None;
+    }
+    let end = guid_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(guid_buf.len());
+    let units = guid_buf.get(..end)?;
+    let s = String::from_utf16(units).ok()?;
+    let trimmed = s.strip_suffix('\\').unwrap_or(&s);
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
 fn query_cluster_size(root: &VerbatimPath) -> u64 {
-    let root_str = format!(r"\\?\{}:\", root.drive_letter());
-    let wide = to_wide_null(OsStr::new(&root_str));
+    let wide = query_volume_mount_root(root).unwrap_or_else(|| {
+        let root_str = format!(r"\\?\{}:\", root.drive_letter());
+        to_wide_null(OsStr::new(&root_str))
+    });
     let mut sectors_per_cluster = 0u32;
     let mut bytes_per_sector = 0u32;
     let mut free_clusters = 0u32;
@@ -459,6 +523,15 @@ pub fn canonicalize_dir_root(path: &Path) -> Result<CanonicalRootInfo, ScanError
             path: path.to_path_buf(),
         });
     }
+    if is_cloud_placeholder(attr_tag.FileAttributes) {
+        return Err(ScanError::RootAccess {
+            path: path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::Unsupported,
+                "cloud placeholder directory is not supported as a scan root",
+            ),
+        });
+    }
     if !is_dir(attr_tag.FileAttributes) {
         return Err(ScanError::RootAccess {
             path: path.to_path_buf(),
@@ -466,7 +539,7 @@ pub fn canonicalize_dir_root(path: &Path) -> Result<CanonicalRootInfo, ScanError
         });
     }
 
-    let verbatim = final_path_by_handle(&handle)?;
+    let verbatim = final_path_by_handle(&handle, path)?;
     let id_info = query_file_id(&handle).map_err(|source| ScanError::RootAccess {
         path: path.to_path_buf(),
         source,
@@ -483,11 +556,12 @@ pub fn canonicalize_dir_root(path: &Path) -> Result<CanonicalRootInfo, ScanError
 }
 
 /// Canonicalize a file path (for example `current_exe()`) via a pinned handle.
-/// Rejects UNC/device paths before opening.
+/// Follows symlinks so a symlinked executable resolves to its real target (`INV-12`),
+/// while rejecting UNC/device paths before opening and after resolution.
 pub fn canonicalize_file_path(path: &Path) -> Result<VerbatimPath, ScanError> {
     let full = validate_and_prefix_local_drive(path, full_path_name_wide(path)?)?;
     #[allow(unsafe_code)]
-    // SAFETY: `full` is null-terminated; opens metadata-only handle.
+    // SAFETY: `full` is null-terminated; opens metadata-only handle following symlinks for real target resolution.
     let raw = unsafe {
         CreateFileW(
             PCWSTR(full.as_ptr()),
@@ -495,7 +569,7 @@ pub fn canonicalize_file_path(path: &Path) -> Result<VerbatimPath, ScanError> {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
             None,
         )
     }
@@ -507,7 +581,7 @@ pub fn canonicalize_file_path(path: &Path) -> Result<VerbatimPath, ScanError> {
         path: path.to_path_buf(),
         source: win32_last_error(),
     })?;
-    final_path_by_handle(&handle)
+    final_path_by_handle(&handle, path)
 }
 
 /// Enumerate direct children of a `VerbatimPath` directory using `FindFirstFileExW`
@@ -571,6 +645,38 @@ pub fn read_dir_entries(dir: &VerbatimPath) -> Result<Vec<Win32DirEntry>, ScanEr
     Ok(entries)
 }
 
+/// Query a single path's attributes, reparse tag, and last-write time without following
+/// reparse points or opening a file handle (`INV-04`, `INV-05`).
+pub(crate) fn read_path_entry(path: &VerbatimPath) -> Option<Win32DirEntry> {
+    if path.is_volume_root() {
+        return None;
+    }
+    let mut pattern: Vec<u16> = Vec::with_capacity(path.as_wide().len() + 1);
+    pattern.extend_from_slice(path.as_wide());
+    pattern.push(0);
+
+    let mut data = WIN32_FIND_DATAW::default();
+    #[allow(unsafe_code)]
+    // SAFETY: `pattern` is null-terminated; `data` is valid writable storage for `WIN32_FIND_DATAW`.
+    let raw = unsafe {
+        FindFirstFileExW(
+            PCWSTR(pattern.as_ptr()),
+            FindExInfoBasic,
+            std::ptr::from_mut(&mut data).cast(),
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+    match raw {
+        Ok(h) if !h.is_invalid() && !h.0.is_null() => {
+            let _handle = FindHandle(h);
+            parse_find_data(&data)
+        }
+        _ => None,
+    }
+}
+
 fn parse_find_data(data: &WIN32_FIND_DATAW) -> Option<Win32DirEntry> {
     let end = data
         .cFileName
@@ -602,16 +708,18 @@ fn parse_find_data(data: &WIN32_FIND_DATAW) -> Option<Win32DirEntry> {
 
 /// Inspect a file strictly via a pinned `OwnedHandle` (`INV-02`, `INV-03`, `INV-04`, `INV-05`,
 /// `INV-06`, `INV-08`).
+///
+/// Returns `Ok(None)` for benign mid-scan `NotFound` disappearance (`INV-06` step 6).
 pub fn inspect_file_pinned(
     path: &VerbatimPath,
     expected_volume: VolumeIdentity,
     approved_root: &VerbatimPath,
     deny_list: &SystemDenyList,
-) -> Result<PinnedFileStats, SkipReason> {
+) -> Result<Option<PinnedFileStats>, SkipReason> {
     let wide = to_wide_null(path.as_os_str());
     #[allow(unsafe_code)]
     // SAFETY: `wide` is null-terminated; opens attribute-only handle without following reparse points.
-    let raw = unsafe {
+    let raw = match unsafe {
         CreateFileW(
             PCWSTR(wide.as_ptr()),
             FILE_READ_ATTRIBUTES.0,
@@ -621,10 +729,17 @@ pub fn inspect_file_pinned(
             FILE_FLAG_OPEN_REPARSE_POINT,
             None,
         )
-    }
-    .map_err(|err| {
-        win32_code_from_windows_err(&err).map_or(SkipReason::IoError, map_open_error_to_skip)
-    })?;
+    } {
+        Ok(h) => h,
+        Err(err) => {
+            let code = win32_code_from_windows_err(&err);
+            if matches!(code, Some(c) if c == ERROR_FILE_NOT_FOUND.0 || c == ERROR_PATH_NOT_FOUND.0)
+            {
+                return Ok(None);
+            }
+            return Err(code.map_or(SkipReason::IoError, map_open_error_to_skip));
+        }
+    };
     let handle = owned_from_raw(raw).ok_or(SkipReason::IoError)?;
 
     let attr_tag = query_attr_tag(&handle).map_err(|_| SkipReason::IoError)?;
@@ -637,7 +752,8 @@ pub fn inspect_file_pinned(
         return Err(SkipReason::ReparsePoint);
     }
 
-    let final_path = final_path_by_handle(&handle).map_err(|_| SkipReason::IoError)?;
+    let final_path =
+        final_path_by_handle(&handle, path.as_path()).map_err(|_| SkipReason::IoError)?;
     if deny_list.is_denied(&final_path) {
         return Err(SkipReason::DeniedSystemPath);
     }
@@ -669,13 +785,13 @@ pub fn inspect_file_pinned(
         alloc_fallback
     };
 
-    Ok(PinnedFileStats {
+    Ok(Some(PinnedFileStats {
         file_id,
         volume: VolumeIdentity(id_info.VolumeSerialNumber),
         logical_bytes,
         allocated_bytes,
         link_count: std_info.NumberOfLinks,
-    })
+    }))
 }
 
 /// Returns `true` if the current process token is elevated (Administrator).
@@ -764,10 +880,11 @@ pub fn filetime_to_system_time(ft: FILETIME) -> Option<SystemTime> {
     UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
 }
 
-/// Convert Unix epoch nanoseconds (clamping pre-epoch timestamps to `UNIX_EPOCH`) to `SystemTime`.
+/// Convert Unix epoch nanoseconds to `SystemTime`, returning `None` for pre-epoch values
+/// (matching [`filetime_to_system_time`]).
 pub(crate) fn unix_nanos_to_system_time(nanos: i128) -> Option<SystemTime> {
     if nanos < 0 {
-        return Some(UNIX_EPOCH);
+        return None;
     }
     let nanos_u128 = nanos.cast_unsigned();
     let secs = u64::try_from(nanos_u128 / 1_000_000_000).ok()?;
@@ -837,6 +954,25 @@ mod tests {
             canonicalize_file_path(dev),
             Err(ScanError::InvalidPath {
                 source: PathError::DevicePathNotSupported,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn canonicalize_rejects_embedded_nul_path() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        use std::path::PathBuf;
+        let bad_units: Vec<u16> = "C:\\dev\\"
+            .encode_utf16()
+            .chain([0, u16::from(b'x')])
+            .collect();
+        let bad_path = PathBuf::from(OsString::from_wide(&bad_units));
+        assert!(matches!(
+            canonicalize_dir_root(&bad_path),
+            Err(ScanError::InvalidPath {
+                source: PathError::EmbeddedNul,
                 ..
             })
         ));

@@ -14,9 +14,9 @@ use std::process::ExitCode;
 use clap::Parser;
 use siltmark_core::{
     ActionKind, ActionPlanner, CancellationToken, CompactionError, CompactionOutcome,
-    DetectorRegistry, Ecosystem, NoopProgressSink, PathCanonicalizer, PlanPolicy, PurgeError,
-    PurgeMode, PurgeOutcome, ScanError, ScanRequest, ScanSnapshot, SkipReason, SystemDenyList,
-    VolumeScanner,
+    DetectorRegistry, Ecosystem, NoopProgressSink, PathCanonicalizer, PlanPolicy, ProgressSink,
+    PurgeError, PurgeMode, PurgeOutcome, ScanError, ScanRequest, ScanSnapshot, SkipReason,
+    SystemDenyList, VolumeScanner,
 };
 use siltmark_ntfs::{
     FsActivityReader, MftVolumeScanner, WalkDirScanner, Win32PathCanonicalizer,
@@ -69,6 +69,33 @@ fn main() -> ExitCode {
     }
 }
 
+pub(crate) fn run_scan_with_progress(
+    request: &ScanRequest,
+    deny_list: &SystemDenyList,
+    cancel: &CancellationToken,
+    progress: &dyn ProgressSink,
+) -> Result<ScanSnapshot, ScanError> {
+    if request.use_mft {
+        MftVolumeScanner.scan(
+            request,
+            &DetectorRegistry::built_in(),
+            deny_list,
+            &FsActivityReader,
+            cancel,
+            progress,
+        )
+    } else {
+        WalkDirScanner.scan(
+            request,
+            &DetectorRegistry::built_in(),
+            deny_list,
+            &FsActivityReader,
+            cancel,
+            progress,
+        )
+    }
+}
+
 fn execute_scan(
     paths: &[PathBuf],
     use_mft: bool,
@@ -106,25 +133,7 @@ fn execute_scan(
         use_mft,
     };
 
-    let scan_result = if use_mft {
-        MftVolumeScanner.scan(
-            &request,
-            &DetectorRegistry::built_in(),
-            deny_list,
-            &FsActivityReader,
-            cancel,
-            &NoopProgressSink,
-        )
-    } else {
-        WalkDirScanner.scan(
-            &request,
-            &DetectorRegistry::built_in(),
-            deny_list,
-            &FsActivityReader,
-            cancel,
-            &NoopProgressSink,
-        )
-    };
+    let scan_result = run_scan_with_progress(&request, deny_list, cancel, &NoopProgressSink);
 
     match scan_result {
         Ok(s) => Ok(s),
@@ -204,7 +213,7 @@ fn run_scan(args: &ScanArgs, config: &UserConfig) -> ExitCode {
 
 fn run_inspect(args: &InspectArgs, config: &UserConfig) -> ExitCode {
     let cancel = setup_cancel();
-    let deny_list = build_deny_list(config);
+    let mut deny_list = build_deny_list(config);
     let canonicalizer = Win32PathCanonicalizer;
     let info = match canonicalizer.canonicalize_dir(&args.dir) {
         Ok(i) => i,
@@ -216,6 +225,11 @@ fn run_inspect(args: &InspectArgs, config: &UserConfig) -> ExitCode {
             });
         }
     };
+    if let Some(mount) = siltmark_ntfs::win32::resolve_volume_mount_root(&info.path)
+        && !mount.is_volume_root()
+    {
+        deny_list = deny_list.with_volume_mount_roots([mount]);
+    }
     if deny_list.is_denied(&info.path) {
         let _ = writeln!(
             io::stderr(),
@@ -264,39 +278,26 @@ fn run_inspect(args: &InspectArgs, config: &UserConfig) -> ExitCode {
     })
 }
 
-fn run_compact(args: &CompactArgs, config: &UserConfig) -> ExitCode {
-    let cancel = setup_cancel();
-    let deny_list = build_deny_list(config);
-    let algo = args.algo.or(config.defaults.algo).unwrap_or_default();
-    let recompress = args.recompress || config.defaults.recompress;
-    let include_hardlinks = args.include_hardlinks || config.defaults.include_hardlinks;
-    let include_unknown_dormancy =
-        args.include_unknown_dormancy || config.defaults.include_unknown_dormancy;
-    let min_size = args.min_size.or(config.defaults.min_size);
-    let min_age = args.min_age.or(config.defaults.min_age);
-    let threads = args.threads.or(config.defaults.threads);
-    let ecosystems = args
-        .ecosystem
-        .as_deref()
-        .or(config.defaults.ecosystems.as_deref());
-    let snapshot = match execute_scan(
-        &args.paths,
-        args.mft,
-        ecosystems,
-        min_size,
-        None,
-        &deny_list,
-        &cancel,
-    ) {
-        Ok(s) => s,
-        Err(code) => return code,
-    };
-
-    let action = ActionKind::Compact {
-        algo,
-        recompress,
-        include_hardlinks,
-    };
+#[allow(clippy::too_many_arguments)]
+fn scan_and_plan_mutation(
+    paths: &[PathBuf],
+    use_mft: bool,
+    ecosystem_cli: Option<&[Ecosystem]>,
+    min_size_cli: Option<u64>,
+    min_age_cli: Option<u64>,
+    include_unknown_cli: bool,
+    action: ActionKind,
+    config: &UserConfig,
+    deny_list: &SystemDenyList,
+    cancel: &CancellationToken,
+) -> Result<(siltmark_core::ScanSnapshot, siltmark_core::ActionPlan), ExitCode> {
+    let include_unknown_dormancy = include_unknown_cli || config.defaults.include_unknown_dormancy;
+    let min_size = min_size_cli.or(config.defaults.min_size);
+    let min_age = min_age_cli.or(config.defaults.min_age);
+    let ecosystems = ecosystem_cli.or(config.defaults.ecosystems.as_deref());
+    let snapshot = execute_scan(
+        paths, use_mft, ecosystems, min_size, None, deny_list, cancel,
+    )?;
     let policy = PlanPolicy {
         action,
         min_age_days: min_age,
@@ -306,6 +307,56 @@ fn run_compact(args: &CompactArgs, config: &UserConfig) -> ExitCode {
     for warn in &snapshot.warnings {
         let _ = writeln!(io::stderr(), "warning: {warn}");
     }
+    Ok((snapshot, plan))
+}
+
+fn build_pool_with_warnings(
+    threads: Option<usize>,
+    has_work: bool,
+    cancelled: bool,
+    warnings: &mut Vec<String>,
+) -> Option<siltmark_wof::ThreadPool> {
+    if !has_work || cancelled {
+        return None;
+    }
+    match WofCompactionBackend::build_thread_pool(threads) {
+        Ok(p) => p,
+        Err(msg) => {
+            let full = format!("{msg}; falling back to default pool");
+            let _ = writeln!(io::stderr(), "warning: {full}");
+            warnings.push(full);
+            None
+        }
+    }
+}
+
+fn run_compact(args: &CompactArgs, config: &UserConfig) -> ExitCode {
+    let cancel = setup_cancel();
+    let deny_list = build_deny_list(config);
+    let algo = args.algo.or(config.defaults.algo).unwrap_or_default();
+    let recompress = args.recompress || config.defaults.recompress;
+    let include_hardlinks = args.include_hardlinks || config.defaults.include_hardlinks;
+    let threads = args.threads.or(config.defaults.threads);
+    let action = ActionKind::Compact {
+        algo,
+        recompress,
+        include_hardlinks,
+    };
+    let (snapshot, plan) = match scan_and_plan_mutation(
+        &args.paths,
+        args.mft,
+        args.ecosystem.as_deref(),
+        args.min_size,
+        args.min_age,
+        args.include_unknown_dormancy,
+        action,
+        config,
+        &deny_list,
+        &cancel,
+    ) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
 
     if !args.apply {
         return render_dry_run(
@@ -319,6 +370,13 @@ fn run_compact(args: &CompactArgs, config: &UserConfig) -> ExitCode {
     }
 
     let backend = WofCompactionBackend::new(deny_list);
+    let mut warnings = snapshot.warnings;
+    let pool = build_pool_with_warnings(
+        threads,
+        !plan.actions.is_empty(),
+        cancel.is_cancelled(),
+        &mut warnings,
+    );
     let mut outcomes = Vec::with_capacity(plan.actions.len());
     let mut skipped = snapshot.skipped;
     for item in &plan.skipped {
@@ -332,12 +390,12 @@ fn run_compact(args: &CompactArgs, config: &UserConfig) -> ExitCode {
             cancelled = true;
             break;
         }
-        match backend.compact_dir(
+        match backend.compact_dir_in_pool(
             &planned.path,
             algo,
             recompress,
             include_hardlinks,
-            threads,
+            pool.as_ref(),
             &cancel,
         ) {
             Ok(outcome) => {
@@ -357,6 +415,9 @@ fn run_compact(args: &CompactArgs, config: &UserConfig) -> ExitCode {
             }
         }
     }
+    if cancel.is_cancelled() {
+        cancelled = true;
+    }
 
     let stdout = io::stdout();
     let mut handle = stdout.lock();
@@ -365,7 +426,7 @@ fn run_compact(args: &CompactArgs, config: &UserConfig) -> ExitCode {
             "compact",
             &outcomes,
             &skipped,
-            &snapshot.warnings,
+            &warnings,
             cancelled,
             &mut handle,
         )
@@ -388,38 +449,23 @@ fn run_compact(args: &CompactArgs, config: &UserConfig) -> ExitCode {
 fn run_decompress(args: &DecompressArgs, config: &UserConfig) -> ExitCode {
     let cancel = setup_cancel();
     let deny_list = build_deny_list(config);
-    let include_unknown_dormancy =
-        args.include_unknown_dormancy || config.defaults.include_unknown_dormancy;
-    let min_size = args.min_size.or(config.defaults.min_size);
-    let min_age = args.min_age.or(config.defaults.min_age);
     let threads = args.threads.or(config.defaults.threads);
-    let ecosystems = args
-        .ecosystem
-        .as_deref()
-        .or(config.defaults.ecosystems.as_deref());
-    let snapshot = match execute_scan(
+    let action = ActionKind::Decompress;
+    let (snapshot, plan) = match scan_and_plan_mutation(
         &args.paths,
         args.mft,
-        ecosystems,
-        min_size,
-        None,
+        args.ecosystem.as_deref(),
+        args.min_size,
+        args.min_age,
+        args.include_unknown_dormancy,
+        action,
+        config,
         &deny_list,
         &cancel,
     ) {
-        Ok(s) => s,
+        Ok(pair) => pair,
         Err(code) => return code,
     };
-
-    let action = ActionKind::Decompress;
-    let policy = PlanPolicy {
-        action,
-        min_age_days: min_age,
-        include_unknown_dormancy,
-    };
-    let plan = ActionPlanner::plan(&snapshot, &policy);
-    for warn in &snapshot.warnings {
-        let _ = writeln!(io::stderr(), "warning: {warn}");
-    }
 
     if !args.apply {
         return render_dry_run(
@@ -443,6 +489,13 @@ fn run_decompress(args: &DecompressArgs, config: &UserConfig) -> ExitCode {
         });
     }
 
+    let mut warnings = snapshot.warnings;
+    let pool = build_pool_with_warnings(
+        threads,
+        !plan.actions.is_empty(),
+        cancel.is_cancelled(),
+        &mut warnings,
+    );
     let mut outcomes: Vec<CompactionOutcome> = Vec::with_capacity(plan.actions.len());
     let mut skipped = snapshot.skipped;
     for item in &plan.skipped {
@@ -456,7 +509,11 @@ fn run_decompress(args: &DecompressArgs, config: &UserConfig) -> ExitCode {
             cancelled = true;
             break;
         }
-        match backend.decompress_dir_after_headroom_check(&planned.path, threads, &cancel) {
+        match backend.decompress_dir_after_headroom_check_in_pool(
+            &planned.path,
+            pool.as_ref(),
+            &cancel,
+        ) {
             Ok(outcome) => {
                 if outcome.cancelled {
                     cancelled = true;
@@ -474,6 +531,9 @@ fn run_decompress(args: &DecompressArgs, config: &UserConfig) -> ExitCode {
             }
         }
     }
+    if cancel.is_cancelled() {
+        cancelled = true;
+    }
 
     let stdout = io::stdout();
     let mut handle = stdout.lock();
@@ -482,7 +542,7 @@ fn run_decompress(args: &DecompressArgs, config: &UserConfig) -> ExitCode {
             "decompress",
             &outcomes,
             &skipped,
-            &snapshot.warnings,
+            &warnings,
             cancelled,
             &mut handle,
         )
@@ -505,42 +565,27 @@ fn run_decompress(args: &DecompressArgs, config: &UserConfig) -> ExitCode {
 fn run_purge(args: &PurgeArgs, config: &UserConfig) -> ExitCode {
     let cancel = setup_cancel();
     let deny_list = build_deny_list(config);
-    let include_unknown_dormancy =
-        args.include_unknown_dormancy || config.defaults.include_unknown_dormancy;
-    let min_size = args.min_size.or(config.defaults.min_size);
-    let min_age = args.min_age.or(config.defaults.min_age);
-    let ecosystems = args
-        .ecosystem
-        .as_deref()
-        .or(config.defaults.ecosystems.as_deref());
-    let snapshot = match execute_scan(
-        &args.paths,
-        args.mft,
-        ecosystems,
-        min_size,
-        None,
-        &deny_list,
-        &cancel,
-    ) {
-        Ok(s) => s,
-        Err(code) => return code,
-    };
-
     let mode = if args.permanent {
         PurgeMode::Permanent
     } else {
         PurgeMode::Trash
     };
     let action = ActionKind::Purge { mode };
-    let policy = PlanPolicy {
+    let (snapshot, plan) = match scan_and_plan_mutation(
+        &args.paths,
+        args.mft,
+        args.ecosystem.as_deref(),
+        args.min_size,
+        args.min_age,
+        args.include_unknown_dormancy,
         action,
-        min_age_days: min_age,
-        include_unknown_dormancy,
+        config,
+        &deny_list,
+        &cancel,
+    ) {
+        Ok(pair) => pair,
+        Err(code) => return code,
     };
-    let plan = ActionPlanner::plan(&snapshot, &policy);
-    for warn in &snapshot.warnings {
-        let _ = writeln!(io::stderr(), "warning: {warn}");
-    }
 
     if !args.apply {
         return render_dry_run(
@@ -592,6 +637,9 @@ fn run_purge(args: &PurgeArgs, config: &UserConfig) -> ExitCode {
                 fatal = true;
             }
         }
+    }
+    if cancel.is_cancelled() {
+        cancelled = true;
     }
 
     let stdout = io::stdout();
@@ -657,7 +705,7 @@ fn merge_skipped(dst: &mut BTreeMap<SkipReason, u64>, src: &BTreeMap<SkipReason,
     }
 }
 
-fn has_partial_failure(skipped: &BTreeMap<SkipReason, u64>) -> bool {
+pub(crate) fn has_partial_failure(skipped: &BTreeMap<SkipReason, u64>) -> bool {
     skipped
         .iter()
         .any(|(reason, count)| *count > 0 && reason.is_partial_failure())

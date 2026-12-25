@@ -1,5 +1,5 @@
 use crate::path::VerbatimPath;
-use crate::types::{CompressionAlgorithm, DormancyBand, ScanSnapshot, SkipReason};
+use crate::types::{CompressionAlgorithm, DormancyBand, ScanSnapshot, SizeMetrics, SkipReason};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PurgeMode {
@@ -18,6 +18,25 @@ pub enum ActionKind {
     Purge {
         mode: PurgeMode,
     },
+}
+
+impl ActionKind {
+    /// Estimate bytes affected by executing this action on an artifact (`INV-08`).
+    pub const fn estimate_bytes(self, sizes: &SizeMetrics) -> u64 {
+        match self {
+            Self::Purge { .. } => sizes.unique_allocated_bytes,
+            Self::Compact {
+                include_hardlinks, ..
+            } => {
+                if include_hardlinks {
+                    sizes.allocated_bytes
+                } else {
+                    sizes.unique_allocated_bytes
+                }
+            }
+            Self::Decompress => sizes.allocated_bytes,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,12 +92,7 @@ impl ActionPlanner {
                     _ => {}
                 }
             }
-            let estimated_bytes = match policy.action {
-                ActionKind::Purge { .. } => artifact.sizes.unique_allocated_bytes,
-                ActionKind::Compact { .. } | ActionKind::Decompress => {
-                    artifact.sizes.allocated_bytes
-                }
-            };
+            let estimated_bytes = policy.action.estimate_bytes(&artifact.sizes);
             plan.actions.push(PlannedAction {
                 path: artifact.path.clone(),
                 kind: policy.action,

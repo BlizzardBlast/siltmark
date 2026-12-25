@@ -78,8 +78,15 @@ impl GlobalSizeAggregator {
         artifact_sizes: &SizeMetrics,
         shared_files: &[SharedFileEntry],
     ) {
+        let mut seen_in_artifact: Option<HashSet<FileIdentity>> =
+            (shared_files.len() > 1).then(|| HashSet::with_capacity(shared_files.len()));
         let mut artifact_shared_logical = 0u64;
         for (identity, logical, allocated) in shared_files {
+            if let Some(seen) = seen_in_artifact.as_mut()
+                && !seen.insert(*identity)
+            {
+                continue;
+            }
             artifact_shared_logical = artifact_shared_logical.saturating_add(*logical);
             if self.seen_shared.insert(*identity) {
                 self.total.logical_bytes = self.total.logical_bytes.saturating_add(*logical);
@@ -125,9 +132,9 @@ pub fn collapse_overlapping_roots(mut roots: Vec<CanonicalRootInfo>) -> Vec<Cano
     });
     let mut accepted: Vec<CanonicalRootInfo> = Vec::with_capacity(roots.len());
     for root in roots {
-        let covered = accepted
-            .iter()
-            .any(|existing| root.path.starts_with_component_ci(&existing.path));
+        let covered = accepted.iter().any(|existing| {
+            root.volume == existing.volume && root.path.starts_with_component_ci(&existing.path)
+        });
         if !covered {
             accepted.push(root);
         }

@@ -18,19 +18,18 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use siltmark_core::{
-    CancellationToken, CompactionError, DetectorRegistry, Ecosystem, ProgressEvent, ProgressSink,
-    PurgeError, PurgeMode, ScanError, ScanRequest, ScanSnapshot, SkipReason, SystemDenyList,
-    VerbatimPath, VolumeScanner,
+    CancellationToken, CompactionError, Ecosystem, ProgressEvent, ProgressSink, PurgeError,
+    PurgeMode, ScanError, ScanRequest, ScanSnapshot, SkipReason, SystemDenyList, VerbatimPath,
 };
-use siltmark_ntfs::{FsActivityReader, MftVolumeScanner, WalkDirScanner, win32};
+use siltmark_ntfs::win32;
 use siltmark_wof::{Win32PurgeBackend, WofCompactionBackend};
 
 use crate::cli::UiArgs;
 use crate::config::UserConfig;
 use crate::exit::{ExitContext, determine_exit_code};
-use crate::output::format_bytes;
-use crate::tui::state::{AppState, PendingAction, UiCommand, UiMode};
-use crate::{build_deny_list, setup_cancel};
+use crate::output::{format_bytes, format_skipped_summary};
+use crate::tui::state::{AppState, PendingAction, ResultTone, UiCommand, UiMode};
+use crate::{build_deny_list, has_partial_failure, run_scan_with_progress, setup_cancel};
 
 struct StampedMsg {
     generation: u64,
@@ -42,7 +41,7 @@ enum WorkerMsg {
     ScanFinished(Result<ScanSnapshot, String>),
     InspectFinished {
         path: VerbatimPath,
-        result: Result<String, String>,
+        result: Result<(Vec<String>, ResultTone, bool), String>,
     },
     ActionProgress {
         completed: usize,
@@ -53,6 +52,7 @@ enum WorkerMsg {
         title: String,
         lines: Vec<String>,
         should_refresh: bool,
+        tone: ResultTone,
     },
 }
 
@@ -184,11 +184,17 @@ pub fn run_ui(args: &UiArgs, config: &UserConfig) -> ExitCode {
         deny_list,
     };
 
-    // Ensure panic unwinds cleanly restore raw mode and alternate screen.
+    // Under `panic = "unwind"` (dev/test), only tear down terminal state when the main UI thread
+    // panics so worker panics can be caught via `JoinHandle::join()` and shown in the status bar.
+    // Under `panic = "abort"` (release profile), any thread panic aborts the whole process
+    // immediately, so we must always restore the terminal and run the previous panic hook.
+    let main_thread = std::thread::current().id();
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        restore_terminal();
-        prev_hook(info);
+        if cfg!(panic = "abort") || std::thread::current().id() == main_thread {
+            restore_terminal();
+            prev_hook(info);
+        }
     }));
 
     let guard = match TerminalGuard::enter() {
@@ -229,6 +235,7 @@ pub fn run_ui(args: &UiArgs, config: &UserConfig) -> ExitCode {
         tx.clone(),
     ));
     let mut interrupted = false;
+    let mut fatal_poll_err = false;
 
     loop {
         drain_messages(&rx, worker_gen, &mut app);
@@ -255,42 +262,58 @@ pub fn run_ui(args: &UiArgs, config: &UserConfig) -> ExitCode {
             app.status = Some(format!("render error: {err}"));
         }
 
-        if let Ok(true) = event::poll(Duration::from_millis(50))
-            && let Ok(Event::Key(key)) = event::read()
-            && key.kind == KeyEventKind::Press
-        {
-            let cmd = app.handle_key(key.code, key.modifiers);
-            match cmd {
-                UiCommand::None => {}
-                UiCommand::Quit => break,
-                UiCommand::CancelActive => {
-                    if let Some(ref w) = worker {
-                        w.cancel.cancel();
+        match event::poll(Duration::from_millis(50)) {
+            Ok(true) => match event::read() {
+                Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+                    let cmd = app.handle_key(key.code, key.modifiers);
+                    match cmd {
+                        UiCommand::None => {}
+                        UiCommand::Quit => break,
+                        UiCommand::CancelActive => {
+                            if let Some(ref w) = worker {
+                                w.cancel.cancel();
+                            }
+                            app.status = Some("Cancellation requested...".to_owned());
+                        }
+                        UiCommand::StartScan => {
+                            replace_worker(&mut worker, &mut worker_gen, |g| {
+                                spawn_scan_worker(g, scan_params.clone(), tx.clone())
+                            });
+                        }
+                        UiCommand::InspectPath(path) => {
+                            replace_worker(&mut worker, &mut worker_gen, |g| {
+                                spawn_inspect_worker(
+                                    g,
+                                    path,
+                                    scan_params.deny_list.clone(),
+                                    tx.clone(),
+                                )
+                            });
+                        }
+                        UiCommand::Execute { action, targets } => {
+                            replace_worker(&mut worker, &mut worker_gen, |g| {
+                                spawn_action_worker(
+                                    g,
+                                    action,
+                                    targets,
+                                    scan_params.threads,
+                                    scan_params.deny_list.clone(),
+                                    tx.clone(),
+                                )
+                            });
+                        }
                     }
-                    app.status = Some("Cancellation requested...".to_owned());
                 }
-                UiCommand::StartScan => {
-                    replace_worker(&mut worker, &mut worker_gen, |g| {
-                        spawn_scan_worker(g, scan_params.clone(), tx.clone())
-                    });
+                Ok(_) => {}
+                Err(_) => {
+                    fatal_poll_err = true;
+                    break;
                 }
-                UiCommand::InspectPath(path) => {
-                    replace_worker(&mut worker, &mut worker_gen, |g| {
-                        spawn_inspect_worker(g, path, scan_params.deny_list.clone(), tx.clone())
-                    });
-                }
-                UiCommand::Execute { action, targets } => {
-                    replace_worker(&mut worker, &mut worker_gen, |g| {
-                        spawn_action_worker(
-                            g,
-                            action,
-                            targets,
-                            scan_params.threads,
-                            scan_params.deny_list.clone(),
-                            tx.clone(),
-                        )
-                    });
-                }
+            },
+            Ok(false) => {}
+            Err(_) => {
+                fatal_poll_err = true;
+                break;
             }
         }
     }
@@ -303,6 +326,7 @@ pub fn run_ui(args: &UiArgs, config: &UserConfig) -> ExitCode {
 
     determine_exit_code(ExitContext {
         cancelled: interrupted,
+        fatal: fatal_poll_err,
         ..ExitContext::default()
     })
 }
@@ -346,10 +370,34 @@ fn drain_messages(rx: &Receiver<StampedMsg>, active_gen: u64, app: &mut AppState
             }
             WorkerMsg::InspectFinished { path, result } => {
                 let (p, _) = path.display_dos_lossy();
-                app.status = Some(match result {
-                    Ok(summary) => format!("Inspect {p}: {summary}"),
-                    Err(err) => format!("Inspect failed ({p}): {err}"),
-                });
+                if matches!(app.mode, UiMode::Running { .. } | UiMode::Browse) {
+                    match result {
+                        Ok((lines, tone, cancelled)) => {
+                            app.mode = UiMode::ResultSummary {
+                                title: "Inspect".to_owned(),
+                                lines,
+                                should_refresh: false,
+                                tone,
+                            };
+                            app.status = Some(if cancelled {
+                                "Inspect cancelled".to_owned()
+                            } else if tone == ResultTone::Warn {
+                                "Inspect complete (with warnings)".to_owned()
+                            } else {
+                                "Inspect complete".to_owned()
+                            });
+                        }
+                        Err(err) => {
+                            app.mode = UiMode::ResultSummary {
+                                title: "Inspect Failed".to_owned(),
+                                lines: vec![format!("Path: {p}"), format!("Error: {err}")],
+                                should_refresh: false,
+                                tone: ResultTone::Error,
+                            };
+                            app.status = Some("Inspect failed".to_owned());
+                        }
+                    }
+                }
             }
             WorkerMsg::ActionProgress {
                 completed,
@@ -372,11 +420,14 @@ fn drain_messages(rx: &Receiver<StampedMsg>, active_gen: u64, app: &mut AppState
                 title,
                 lines,
                 should_refresh,
+                tone,
             } => {
+                app.status = Some(title.clone());
                 app.mode = UiMode::ResultSummary {
                     title,
                     lines,
                     should_refresh,
+                    tone,
                 };
             }
         }
@@ -398,25 +449,7 @@ fn spawn_scan_worker(generation: u64, params: ScanParams, tx: Sender<StampedMsg>
             generation,
             tx: tx.clone(),
         };
-        let res = if params.use_mft {
-            MftVolumeScanner.scan(
-                &request,
-                &DetectorRegistry::built_in(),
-                &params.deny_list,
-                &FsActivityReader,
-                &cancel_bg,
-                &sink,
-            )
-        } else {
-            WalkDirScanner.scan(
-                &request,
-                &DetectorRegistry::built_in(),
-                &params.deny_list,
-                &FsActivityReader,
-                &cancel_bg,
-                &sink,
-            )
-        };
+        let res = run_scan_with_progress(&request, &params.deny_list, &cancel_bg, &sink);
         let msg = match res {
             Ok(snapshot) => WorkerMsg::ScanFinished(Ok(snapshot)),
             Err(ScanError::ElevationRequired) => {
@@ -439,14 +472,46 @@ fn spawn_inspect_worker(
     let cancel_bg = cancel.clone();
     let handle = std::thread::spawn(move || {
         let backend = WofCompactionBackend::new(deny_list);
+        let (display_path, _) = path.display_dos_lossy();
         let result = match backend.inspect_dir(&path, &cancel_bg) {
-            Ok(report) => Ok(format!(
-                "{}/{} WOF-compressed | Logical: {} | Allocated: {}",
-                report.wof_compressed_files,
-                report.total_files,
-                format_bytes(report.logical_bytes),
-                format_bytes(report.allocated_bytes),
-            )),
+            Ok(report) => {
+                let mut lines = vec![
+                    format!("Path: {display_path}"),
+                    format!(
+                        "WOF-compressed: {}/{} files",
+                        report.wof_compressed_files, report.total_files
+                    ),
+                ];
+                if !report.by_algorithm.is_empty() {
+                    let algos: Vec<String> = report
+                        .by_algorithm
+                        .iter()
+                        .map(|(a, c)| format!("{}={c}", a.as_str()))
+                        .collect();
+                    lines.push(format!("Algorithms: {}", algos.join(", ")));
+                }
+                lines.push(format!(
+                    "Logical: {} | Allocated: {} | Saved: {}",
+                    format_bytes(report.logical_bytes),
+                    format_bytes(report.allocated_bytes),
+                    format_bytes(report.logical_bytes.saturating_sub(report.allocated_bytes)),
+                ));
+                if !report.skipped.is_empty() {
+                    lines.push(format!(
+                        "Skipped: {}",
+                        format_skipped_summary(&report.skipped)
+                    ));
+                }
+                if report.cancelled {
+                    lines.push("Inspection cancelled by user.".to_owned());
+                }
+                let tone = if report.cancelled || has_partial_failure(&report.skipped) {
+                    ResultTone::Warn
+                } else {
+                    ResultTone::Ok
+                };
+                Ok((lines, tone, report.cancelled))
+            }
             Err(err) => Err(err.to_string()),
         };
         let _ = tx.send(StampedMsg {
@@ -468,7 +533,7 @@ fn spawn_action_worker(
     let cancel = CancellationToken::new();
     let cancel_bg = cancel.clone();
     let handle = std::thread::spawn(move || {
-        let (title, lines, should_refresh) = match action {
+        let (title, lines, should_refresh, tone) = match action {
             PendingAction::Compact {
                 algo,
                 recompress,
@@ -497,6 +562,7 @@ fn spawn_action_worker(
                 title,
                 lines,
                 should_refresh,
+                tone,
             },
         });
     });
@@ -514,8 +580,16 @@ fn run_compact_batch(
     deny_list: &SystemDenyList,
     cancel: &CancellationToken,
     tx: &Sender<StampedMsg>,
-) -> (String, Vec<String>, bool) {
+) -> (String, Vec<String>, bool, ResultTone) {
     let backend = WofCompactionBackend::new(deny_list.clone());
+    let (pool, pool_warning) = if cancel.is_cancelled() || targets.is_empty() {
+        (None, None)
+    } else {
+        match WofCompactionBackend::build_thread_pool(threads) {
+            Ok(p) => (p, None),
+            Err(msg) => (None, Some(msg)),
+        }
+    };
     let total = targets.len();
     let mut files_modified = 0u64;
     let mut bytes_before = 0u64;
@@ -536,7 +610,14 @@ fn run_compact_batch(
                 current: display.clone(),
             },
         });
-        match backend.compact_dir(path, algo, recompress, include_hardlinks, threads, cancel) {
+        match backend.compact_dir_in_pool(
+            path,
+            algo,
+            recompress,
+            include_hardlinks,
+            pool.as_ref(),
+            cancel,
+        ) {
             Ok(outcome) => {
                 files_modified = files_modified.saturating_add(outcome.files_modified);
                 bytes_before = bytes_before.saturating_add(outcome.bytes_before);
@@ -563,8 +644,19 @@ fn run_compact_batch(
             format_bytes(bytes_before.saturating_sub(bytes_after))
         ),
     ];
-    append_skipped_and_errors(&mut lines, &skipped, &errors, cancel.is_cancelled());
-    ("Compact Complete".to_owned(), lines, files_modified > 0)
+    let has_pool_warning = pool_warning.is_some();
+    if let Some(warn) = pool_warning {
+        lines.push(format!("Warning: {warn}"));
+    }
+    let cancelled = cancel.is_cancelled();
+    append_skipped_and_errors(&mut lines, &skipped, &errors, cancelled);
+    let tone = batch_result_tone(&errors, &skipped, cancelled, has_pool_warning);
+    (
+        batch_result_title("Compact", cancelled, tone),
+        lines,
+        files_modified > 0,
+        tone,
+    )
 }
 
 fn run_decompress_batch(
@@ -574,16 +666,33 @@ fn run_decompress_batch(
     deny_list: &SystemDenyList,
     cancel: &CancellationToken,
     tx: &Sender<StampedMsg>,
-) -> (String, Vec<String>, bool) {
+) -> (String, Vec<String>, bool, ResultTone) {
+    let _ = tx.send(StampedMsg {
+        generation,
+        msg: WorkerMsg::ActionProgress {
+            completed: 0,
+            total: targets.len(),
+            current: "Checking free disk headroom...".to_owned(),
+        },
+    });
     let backend = WofCompactionBackend::new(deny_list.clone());
     if let Err(err) = backend.check_decompress_headroom(targets, cancel) {
         return (
             "Decompress Aborted".to_owned(),
             vec![format!("Headroom check failed: {err}")],
             false,
+            ResultTone::Error,
         );
     }
 
+    let (pool, pool_warning) = if cancel.is_cancelled() || targets.is_empty() {
+        (None, None)
+    } else {
+        match WofCompactionBackend::build_thread_pool(threads) {
+            Ok(p) => (p, None),
+            Err(msg) => (None, Some(msg)),
+        }
+    };
     let total = targets.len();
     let mut files_modified = 0u64;
     let mut bytes_before = 0u64;
@@ -604,7 +713,7 @@ fn run_decompress_batch(
                 current: display.clone(),
             },
         });
-        match backend.decompress_dir_after_headroom_check(path, threads, cancel) {
+        match backend.decompress_dir_after_headroom_check_in_pool(path, pool.as_ref(), cancel) {
             Ok(outcome) => {
                 files_modified = files_modified.saturating_add(outcome.files_modified);
                 bytes_before = bytes_before.saturating_add(outcome.bytes_before);
@@ -629,8 +738,19 @@ fn run_decompress_batch(
             format_bytes(bytes_after)
         ),
     ];
-    append_skipped_and_errors(&mut lines, &skipped, &errors, cancel.is_cancelled());
-    ("Decompress Complete".to_owned(), lines, files_modified > 0)
+    let has_pool_warning = pool_warning.is_some();
+    if let Some(warn) = pool_warning {
+        lines.push(format!("Warning: {warn}"));
+    }
+    let cancelled = cancel.is_cancelled();
+    append_skipped_and_errors(&mut lines, &skipped, &errors, cancelled);
+    let tone = batch_result_tone(&errors, &skipped, cancelled, has_pool_warning);
+    (
+        batch_result_title("Decompress", cancelled, tone),
+        lines,
+        files_modified > 0,
+        tone,
+    )
 }
 
 fn run_purge_batch(
@@ -640,7 +760,7 @@ fn run_purge_batch(
     deny_list: &SystemDenyList,
     cancel: &CancellationToken,
     tx: &Sender<StampedMsg>,
-) -> (String, Vec<String>, bool) {
+) -> (String, Vec<String>, bool, ResultTone) {
     let backend = Win32PurgeBackend::new(deny_list.clone());
     let total = targets.len();
     let mut artifacts_deleted = 0u64;
@@ -694,9 +814,43 @@ fn run_purge_batch(
         format!("Artifacts deleted: {artifacts_deleted}/{total}"),
         format!("Files deleted: {files_deleted} | Dirs deleted: {dirs_deleted}"),
     ];
-    append_skipped_and_errors(&mut lines, &skipped, &errors, cancel.is_cancelled());
+    let cancelled = cancel.is_cancelled();
+    append_skipped_and_errors(&mut lines, &skipped, &errors, cancelled);
     let should_refresh = artifacts_deleted > 0 || files_deleted > 0 || dirs_deleted > 0;
-    ("Purge Complete".to_owned(), lines, should_refresh)
+    let tone = batch_result_tone(&errors, &skipped, cancelled, false);
+    (
+        batch_result_title("Purge", cancelled, tone),
+        lines,
+        should_refresh,
+        tone,
+    )
+}
+
+fn batch_result_title(verb: &str, cancelled: bool, tone: ResultTone) -> String {
+    if cancelled {
+        format!("{verb} Cancelled")
+    } else {
+        match tone {
+            ResultTone::Ok => format!("{verb} Complete"),
+            ResultTone::Warn => format!("{verb} Complete (warnings)"),
+            ResultTone::Error => format!("{verb} Failed"),
+        }
+    }
+}
+
+fn batch_result_tone(
+    errors: &[String],
+    skipped: &BTreeMap<SkipReason, u64>,
+    cancelled: bool,
+    has_warnings: bool,
+) -> ResultTone {
+    if !errors.is_empty() {
+        ResultTone::Error
+    } else if cancelled || has_warnings || has_partial_failure(skipped) {
+        ResultTone::Warn
+    } else {
+        ResultTone::Ok
+    }
 }
 
 fn append_skipped_and_errors(
@@ -706,11 +860,7 @@ fn append_skipped_and_errors(
     cancelled: bool,
 ) {
     if !skipped.is_empty() {
-        let summary: Vec<String> = skipped
-            .iter()
-            .map(|(k, v)| format!("{}={v}", k.as_str()))
-            .collect();
-        lines.push(format!("Skipped: {}", summary.join(", ")));
+        lines.push(format!("Skipped: {}", format_skipped_summary(skipped)));
     }
     for err in errors.iter().take(4) {
         lines.push(format!("Error: {err}"));
@@ -720,5 +870,56 @@ fn append_skipped_and_errors(
     }
     if cancelled {
         lines.push("Operation cancelled by user.".to_owned());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_result_tone_warns_on_partial_failure_even_when_files_modified() {
+        let mut skipped = BTreeMap::new();
+        skipped.insert(SkipReason::Locked, 1);
+        assert_eq!(
+            batch_result_tone(&[], &skipped, false, false),
+            ResultTone::Warn
+        );
+        assert_eq!(
+            batch_result_tone(&["boom".to_owned()], &skipped, false, false),
+            ResultTone::Error
+        );
+        assert_eq!(
+            batch_result_tone(&[], &BTreeMap::new(), true, false),
+            ResultTone::Warn
+        );
+        assert_eq!(
+            batch_result_tone(&[], &BTreeMap::new(), false, true),
+            ResultTone::Warn
+        );
+        assert_eq!(
+            batch_result_tone(&[], &BTreeMap::new(), false, false),
+            ResultTone::Ok
+        );
+    }
+
+    #[test]
+    fn batch_result_title_reflects_cancel_warn_and_error() {
+        assert_eq!(
+            batch_result_title("Compact", false, ResultTone::Ok),
+            "Compact Complete"
+        );
+        assert_eq!(
+            batch_result_title("Compact", true, ResultTone::Warn),
+            "Compact Cancelled"
+        );
+        assert_eq!(
+            batch_result_title("Decompress", false, ResultTone::Warn),
+            "Decompress Complete (warnings)"
+        );
+        assert_eq!(
+            batch_result_title("Purge", false, ResultTone::Error),
+            "Purge Failed"
+        );
     }
 }

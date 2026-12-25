@@ -71,8 +71,9 @@ jobs:
         shell: pwsh
         run: |
           $exe = "target/x86_64-pc-windows-msvc/release/siltmark.exe"
-          $ver = (& $exe --version).Trim()
+          $verRaw = (& $exe --version) | Out-String
           if ($LASTEXITCODE -ne 0) { throw "--version failed with $LASTEXITCODE" }
+          $ver = $verRaw.Trim()
           if ($ver -ne "siltmark $env:RELEASE_VERSION") {
             throw "Expected 'siltmark $env:RELEASE_VERSION', got '$ver'"
           }

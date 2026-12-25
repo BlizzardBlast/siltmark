@@ -48,6 +48,12 @@ pub trait ActivityReader: Send + Sync {
         deny_list: &SystemDenyList,
         cancel: &CancellationToken,
     ) -> ActivityMap;
+
+    /// Returns `true` if this reader already incorporates NTFS USN journal activity for
+    /// `root`, so `MftVolumeScanner` should skip running an additional live USN journal scan.
+    fn includes_usn_for_root(&self, _root: &VerbatimPath) -> bool {
+        false
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -1,5 +1,7 @@
+use std::cmp::Ordering;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 
@@ -20,10 +22,36 @@ const UPPER_Z: u16 = b'Z' as u16;
 /// - No trailing `\` except on a volume root (`\\?\X:\`).
 /// - No `.` or `..` path segments.
 /// - Never a UNC path (`\\?\UNC\...`) or device path (`\\.\...`).
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone)]
 pub struct VerbatimPath {
     inner: OsString,
     units: Vec<u16>,
+}
+
+impl PartialEq for VerbatimPath {
+    fn eq(&self, other: &Self) -> bool {
+        self.units == other.units
+    }
+}
+
+impl Eq for VerbatimPath {}
+
+impl PartialOrd for VerbatimPath {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for VerbatimPath {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.units.cmp(&other.units)
+    }
+}
+
+impl Hash for VerbatimPath {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.units.hash(state);
+    }
 }
 
 impl VerbatimPath {

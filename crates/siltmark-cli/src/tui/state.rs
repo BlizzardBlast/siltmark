@@ -3,7 +3,8 @@ use std::collections::BTreeSet;
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::widgets::TableState;
 use siltmark_core::{
-    ArtifactMatch, CompressionAlgorithm, Ecosystem, PurgeMode, ScanSnapshot, VerbatimPath,
+    ActionKind, ArtifactMatch, CompressionAlgorithm, Ecosystem, PurgeMode, ScanSnapshot,
+    VerbatimPath,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -70,6 +71,30 @@ impl PendingAction {
             }
         )
     }
+
+    pub const fn to_action_kind(self) -> ActionKind {
+        match self {
+            Self::Compact {
+                algo,
+                recompress,
+                include_hardlinks,
+            } => ActionKind::Compact {
+                algo,
+                recompress,
+                include_hardlinks,
+            },
+            Self::Decompress => ActionKind::Decompress,
+            Self::Purge { mode } => ActionKind::Purge { mode },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResultTone {
+    #[default]
+    Ok,
+    Warn,
+    Error,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +120,7 @@ pub enum UiMode {
         title: String,
         lines: Vec<String>,
         should_refresh: bool,
+        tone: ResultTone,
     },
     Help,
 }
@@ -159,20 +185,34 @@ impl AppState {
         let cancelled = snapshot.cancelled;
         let warning_count = snapshot.warnings.len();
         let first_warning = snapshot.warnings.first().cloned();
+        let partial_skips = snapshot
+            .has_partial_failure()
+            .then(|| crate::output::format_skipped_summary(&snapshot.skipped));
         self.snapshot = snapshot;
         self.selected.clear();
+        self.table_state.select(None);
+        *self.table_state.offset_mut() = 0;
         self.apply_filter_and_sort();
         self.mode = UiMode::Browse;
-        self.status = Some(if cancelled {
+        let mut status = if cancelled {
             format!("Scan cancelled ({count} artifacts found)")
         } else if let Some(first) = first_warning {
             format!("Scan complete: {count} artifacts ({warning_count} warning(s): {first})")
         } else {
             format!("Scan complete: {count} artifacts found")
-        });
+        };
+        if let Some(skips) = partial_skips {
+            use std::fmt::Write as _;
+            let _ = write!(status, " [skipped: {skips}]");
+        }
+        self.status = Some(status);
     }
 
     pub fn apply_filter_and_sort(&mut self) {
+        let prev_art_idx = self
+            .table_state
+            .selected()
+            .and_then(|row| self.filtered_indices.get(row).copied());
         let mut indices: Vec<usize> = self
             .snapshot
             .artifacts
@@ -216,13 +256,18 @@ impl AppState {
         // Prune selections no longer visible so hidden filtered-out items can never be mutated.
         let visible: BTreeSet<usize> = self.filtered_indices.iter().copied().collect();
         self.selected.retain(|idx| visible.contains(idx));
+        // Reset scroll offset so shrinking the list never strands earlier rows above the viewport.
+        *self.table_state.offset_mut() = 0;
         if self.filtered_indices.is_empty() {
             self.table_state.select(None);
         } else {
-            let next = self
-                .table_state
-                .selected()
-                .map_or(0, |idx| idx.min(self.filtered_indices.len() - 1));
+            let next = prev_art_idx
+                .and_then(|idx| self.filtered_indices.iter().position(|&x| x == idx))
+                .unwrap_or_else(|| {
+                    self.table_state
+                        .selected()
+                        .map_or(0, |row| row.min(self.filtered_indices.len() - 1))
+                });
             self.table_state.select(Some(next));
         }
     }
@@ -271,9 +316,11 @@ impl AppState {
     pub fn effective_targets(&self) -> Vec<(usize, &ArtifactMatch)> {
         if !self.selected.is_empty() {
             return self
-                .selected
+                .filtered_indices
                 .iter()
-                .filter_map(|&idx| {
+                .copied()
+                .filter(|idx| self.selected.contains(idx))
+                .filter_map(|idx| {
                     let art = self.snapshot.artifacts.get(idx)?;
                     if art.self_excluded {
                         None
@@ -343,19 +390,18 @@ impl AppState {
             self.status = Some("No eligible (non-self-excluded) artifact selected".to_owned());
             return;
         }
+        let kind = action.to_action_kind();
         let estimated_bytes = targets_meta.iter().fold(0u64, |acc, (_, a)| {
-            let bytes = match action {
-                PendingAction::Purge { .. } => a.sizes.unique_allocated_bytes,
-                PendingAction::Compact { .. } | PendingAction::Decompress => {
-                    a.sizes.allocated_bytes
-                }
-            };
-            acc.saturating_add(bytes)
+            acc.saturating_add(kind.estimate_bytes(&a.sizes))
         });
         let targets: Vec<VerbatimPath> = targets_meta
             .into_iter()
             .map(|(_, a)| a.path.clone())
             .collect();
+        self.status = Some(format!(
+            "Confirm {}: press 'y' to proceed or 'n'/Esc to cancel",
+            action.label()
+        ));
         self.mode = UiMode::Confirm {
             action,
             targets,
@@ -369,6 +415,11 @@ impl AppState {
                 UiMode::Scanning { .. } | UiMode::Running { .. } => UiCommand::CancelActive,
                 _ => UiCommand::Quit,
             };
+        }
+        // Ignore Ctrl/Alt chords so navigation keys like Ctrl+D / Ctrl+U / Ctrl+Y never
+        // trigger purge, decompress, or confirmation actions.
+        if modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            return UiCommand::None;
         }
 
         match self.mode.clone() {
@@ -411,6 +462,7 @@ impl AppState {
             } => match code {
                 KeyCode::Char('y' | 'Y') => {
                     let total = targets.len();
+                    self.status = Some(format!("Executing {}...", action.label()));
                     self.mode = UiMode::Running {
                         label: action.label(),
                         completed: 0,
@@ -421,6 +473,7 @@ impl AppState {
                 }
                 KeyCode::Enter if !action.is_permanent() => {
                     let total = targets.len();
+                    self.status = Some(format!("Executing {}...", action.label()));
                     self.mode = UiMode::Running {
                         label: action.label(),
                         completed: 0,
@@ -507,6 +560,12 @@ impl AppState {
                 if let Some((_, art)) = self.current_artifact() {
                     let path = art.path.clone();
                     let (dos, _) = art.path.display_dos_lossy();
+                    self.mode = UiMode::Running {
+                        label: "Inspect".to_owned(),
+                        completed: 0,
+                        total: 1,
+                        current: dos.clone(),
+                    };
                     self.status = Some(format!("Inspecting {dos}..."));
                     UiCommand::InspectPath(path)
                 } else {
@@ -682,6 +741,7 @@ mod tests {
             title: "Decompress Aborted".to_owned(),
             lines: vec!["Headroom check failed".to_owned()],
             should_refresh: false,
+            tone: ResultTone::Error,
         };
         assert_eq!(
             app.handle_key(KeyCode::Enter, KeyModifiers::NONE),
@@ -693,6 +753,7 @@ mod tests {
             title: "Compact Complete".to_owned(),
             lines: vec!["Files modified: 1".to_owned()],
             should_refresh: true,
+            tone: ResultTone::Ok,
         };
         assert_eq!(
             app.handle_key(KeyCode::Enter, KeyModifiers::NONE),
@@ -791,6 +852,7 @@ mod tests {
                 title: "Compact Complete".to_owned(),
                 lines: vec!["Modified: 1 file".to_owned(), "Saved: 400 B".to_owned()],
                 should_refresh: true,
+                tone: ResultTone::Ok,
             };
             terminal.draw(|f| render::draw(f, &mut app)).unwrap();
 
@@ -798,5 +860,194 @@ mod tests {
             app.mode = UiMode::Help;
             terminal.draw(|f| render::draw(f, &mut app)).unwrap();
         }
+    }
+
+    #[test]
+    fn ctrl_and_alt_chords_do_not_trigger_actions_or_confirm() {
+        let mut app = AppState::new(CompressionAlgorithm::Lzx, false, false, false);
+        app.set_snapshot(sample_snapshot());
+        app.handle_key(KeyCode::Char('j'), KeyModifiers::NONE);
+
+        assert_eq!(
+            app.handle_key(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            UiCommand::None
+        );
+        assert_eq!(app.mode, UiMode::Browse);
+        assert_eq!(
+            app.handle_key(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            UiCommand::None
+        );
+        assert_eq!(app.mode, UiMode::Browse);
+
+        app.handle_key(KeyCode::Char('D'), KeyModifiers::SHIFT);
+        assert!(matches!(app.mode, UiMode::Confirm { .. }));
+        assert_eq!(
+            app.handle_key(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            UiCommand::None
+        );
+        assert!(matches!(app.mode, UiMode::Confirm { .. }));
+        assert_eq!(
+            app.handle_key(KeyCode::Char('y'), KeyModifiers::ALT),
+            UiCommand::None
+        );
+        assert!(matches!(app.mode, UiMode::Confirm { .. }));
+    }
+
+    #[test]
+    fn inspect_enters_running_mode_so_esc_cancels_instead_of_quitting() {
+        let mut app = AppState::new(CompressionAlgorithm::Lzx, false, false, false);
+        app.set_snapshot(sample_snapshot());
+        app.handle_key(KeyCode::Char('j'), KeyModifiers::NONE);
+
+        let cmd = app.handle_key(KeyCode::Char('i'), KeyModifiers::NONE);
+        assert!(matches!(cmd, UiCommand::InspectPath(_)));
+        assert!(matches!(app.mode, UiMode::Running { .. }));
+        assert_eq!(
+            app.handle_key(KeyCode::Esc, KeyModifiers::NONE),
+            UiCommand::CancelActive
+        );
+    }
+
+    #[test]
+    fn compact_confirm_estimate_respects_include_hardlinks() {
+        let mut snap = sample_snapshot();
+        if let Some(a) = snap.artifacts.get_mut(1) {
+            a.sizes.allocated_bytes = 1_000;
+            a.sizes.unique_allocated_bytes = 300;
+            a.sizes.shared_hardlink_bytes = 700;
+        }
+        let mut app = AppState::new(CompressionAlgorithm::Lzx, false, false, false);
+        app.set_snapshot(snap);
+        app.handle_key(KeyCode::Char('j'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('x'), KeyModifiers::NONE);
+        match app.mode {
+            UiMode::Confirm {
+                estimated_bytes, ..
+            } => assert_eq!(estimated_bytes, 300),
+            other => panic!("expected Confirm, got {other:?}"),
+        }
+
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        app.include_hardlinks = true;
+        app.handle_key(KeyCode::Char('x'), KeyModifiers::NONE);
+        match app.mode {
+            UiMode::Confirm {
+                estimated_bytes, ..
+            } => assert_eq!(estimated_bytes, 1_000),
+            other => panic!("expected Confirm, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn apply_filter_and_sort_tracks_highlighted_artifact_and_resets_scroll_offset() {
+        let mut snap = sample_snapshot();
+        for i in 0..12 {
+            snap.artifacts.push(ArtifactMatch {
+                detector_id: "node.modules",
+                ecosystem: Ecosystem::JsTs,
+                path: VerbatimPath::from_verbatim_str(&format!(
+                    r"\\?\C:\work\node_{i:02}\node_modules"
+                ))
+                .unwrap(),
+                project_root: VerbatimPath::from_verbatim_str(&format!(r"\\?\C:\work\node_{i:02}"))
+                    .unwrap(),
+                sizes: SizeMetrics {
+                    allocated_bytes: 100 + i,
+                    unique_allocated_bytes: 100 + i,
+                    ..SizeMetrics::default()
+                },
+                dormancy_band: DormancyBand::Dormant,
+                age_days: Some(30 + i),
+                activity_source: ActivitySource::SourceMtime,
+                self_excluded: false,
+                skipped: BTreeMap::new(),
+            });
+        }
+        let mut app = AppState::new(CompressionAlgorithm::Lzx, false, false, false);
+        app.set_snapshot(snap);
+        app.table_state.select(Some(10));
+        *app.table_state.offset_mut() = 10;
+        let tracked = app.current_artifact().unwrap().1.path.clone();
+
+        // Sorting should keep the same artifact highlighted and reset scroll offset to 0.
+        app.handle_key(KeyCode::Char('s'), KeyModifiers::NONE);
+        assert_eq!(app.table_state.offset(), 0);
+        assert_eq!(app.current_artifact().unwrap().1.path, tracked);
+
+        // Filtering down to a tiny set must reset offset so row 0 is never stranded above viewport.
+        *app.table_state.offset_mut() = 10;
+        app.ecosystem_filter = Some(Ecosystem::Rust);
+        app.apply_filter_and_sort();
+        assert_eq!(app.table_state.offset(), 0);
+        assert!(app.table_state.selected().is_some());
+    }
+
+    #[test]
+    fn effective_targets_follows_visible_sort_order() {
+        let mut snap = sample_snapshot();
+        snap.artifacts.push(ArtifactMatch {
+            detector_id: "node.modules",
+            ecosystem: Ecosystem::JsTs,
+            path: VerbatimPath::from_verbatim_str(r"\\?\C:\work\aaa\node_modules").unwrap(),
+            project_root: VerbatimPath::from_verbatim_str(r"\\?\C:\work\aaa").unwrap(),
+            sizes: SizeMetrics {
+                allocated_bytes: 50_000,
+                unique_allocated_bytes: 50_000,
+                ..SizeMetrics::default()
+            },
+            dormancy_band: DormancyBand::Dormant,
+            age_days: Some(40),
+            activity_source: ActivitySource::SourceMtime,
+            self_excluded: false,
+            skipped: BTreeMap::new(),
+        });
+        let mut app = AppState::new(CompressionAlgorithm::Lzx, false, false, false);
+        app.set_snapshot(snap);
+        app.select_all_eligible();
+        let expected: Vec<VerbatimPath> = app
+            .filtered_indices
+            .iter()
+            .filter_map(|&idx| {
+                let a = app.snapshot.artifacts.get(idx)?;
+                (!a.self_excluded).then(|| a.path.clone())
+            })
+            .collect();
+        let actual: Vec<VerbatimPath> = app
+            .effective_targets()
+            .into_iter()
+            .map(|(_, a)| a.path.clone())
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn confirm_updates_status_when_starting_execution() {
+        let mut app = AppState::new(CompressionAlgorithm::Lzx, false, false, false);
+        app.set_snapshot(sample_snapshot());
+        app.handle_key(KeyCode::Char('j'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('D'), KeyModifiers::SHIFT);
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            app.status
+                .as_deref()
+                .is_some_and(|s| s.contains("requires pressing 'y'"))
+        );
+        let cmd = app.handle_key(KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(matches!(cmd, UiCommand::Execute { .. }));
+        assert_eq!(app.status.as_deref(), Some("Executing PERMANENT DELETE..."));
+    }
+
+    #[test]
+    fn set_snapshot_surfaces_partial_scan_skips_in_status() {
+        let mut snap = sample_snapshot();
+        snap.skipped
+            .insert(siltmark_core::SkipReason::AccessDenied, 1);
+        let mut app = AppState::new(CompressionAlgorithm::Lzx, false, false, false);
+        app.set_snapshot(snap);
+        let status = app.status.as_deref().unwrap_or("");
+        assert!(
+            status.contains("[skipped:") && status.contains("access_denied=1"),
+            "expected partial scan skip summary in status, got: {status}"
+        );
     }
 }

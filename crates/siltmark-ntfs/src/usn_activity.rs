@@ -81,11 +81,15 @@ impl DirParentIndex {
         let mut by_key: HashMap<Vec<u16>, VerbatimPath> =
             HashMap::with_capacity(project_roots.len());
         for root in project_roots {
-            by_key.insert(ascii_ci_wide_key(root), root.clone());
+            let mut key = Vec::with_capacity(root.as_wide().len());
+            write_ascii_ci_wide_key(root, &mut key);
+            by_key.insert(key, root.clone());
         }
         let mut result = HashMap::new();
+        let mut key_buf: Vec<u16> = Vec::new();
         for (&dir_ref, path) in &self.paths {
-            if let Some(proj) = by_key.get(&ascii_ci_wide_key(path)) {
+            write_ascii_ci_wide_key(path, &mut key_buf);
+            if let Some(proj) = by_key.get(key_buf.as_slice()) {
                 result.insert(dir_ref, proj.clone());
             }
         }
@@ -93,17 +97,15 @@ impl DirParentIndex {
     }
 }
 
-fn ascii_ci_wide_key(path: &VerbatimPath) -> Vec<u16> {
-    path.as_wide()
-        .iter()
-        .map(|&u| {
-            if (u16::from(b'A')..=u16::from(b'Z')).contains(&u) {
-                u + 32
-            } else {
-                u
-            }
-        })
-        .collect()
+fn write_ascii_ci_wide_key(path: &VerbatimPath, out: &mut Vec<u16>) {
+    out.clear();
+    out.extend(path.as_wide().iter().map(|&u| {
+        if (u16::from(b'A')..=u16::from(b'Z')).contains(&u) {
+            u + 32
+        } else {
+            u
+        }
+    }));
 }
 
 /// Pure aggregator filtering USN events by `DEVELOPER_WRITE_REASONS` and keeping the latest
@@ -164,6 +166,9 @@ impl UsnActivityReader {
         roots: &[VerbatimPath],
         cancel: &CancellationToken,
     ) -> ActivityMap {
+        if cancel.is_cancelled() {
+            return ActivityMap::new();
+        }
         let project_by_ref = index.build_project_lookup(roots);
         if project_by_ref.is_empty() {
             return ActivityMap::new();
@@ -173,11 +178,41 @@ impl UsnActivityReader {
         let Ok(volume) = Volume::new(&dev_path) else {
             return ActivityMap::new();
         };
+        Self::read_usn_for_volume_with_lookup(volume, index, &project_by_ref, cancel)
+    }
+
+    /// Read the live USN Change Journal directly from an already-opened [`Volume`]
+    /// (supports both drive letters and `\\?\Volume{GUID}` folder mount points).
+    pub fn read_usn_for_volume(
+        volume: Volume,
+        index: &DirParentIndex,
+        roots: &[VerbatimPath],
+        cancel: &CancellationToken,
+    ) -> ActivityMap {
+        if cancel.is_cancelled() {
+            return ActivityMap::new();
+        }
+        let project_by_ref = index.build_project_lookup(roots);
+        if project_by_ref.is_empty() {
+            return ActivityMap::new();
+        }
+        Self::read_usn_for_volume_with_lookup(volume, index, &project_by_ref, cancel)
+    }
+
+    fn read_usn_for_volume_with_lookup(
+        volume: Volume,
+        index: &DirParentIndex,
+        project_by_ref: &HashMap<u64, VerbatimPath>,
+        cancel: &CancellationToken,
+    ) -> ActivityMap {
         let options = JournalOptions {
             reason_mask: DEVELOPER_WRITE_REASONS,
             next_usn: NextUsn::First,
             max_history_size: HistorySize::Limited(0),
         };
+        if cancel.is_cancelled() {
+            return ActivityMap::new();
+        }
         let Ok(mut journal) = Journal::new(volume, options) else {
             return ActivityMap::new();
         };
@@ -187,10 +222,10 @@ impl UsnActivityReader {
 
         loop {
             if cancel.is_cancelled() {
-                break;
+                return ActivityMap::new();
             }
             let Ok(page) = journal.read_sized(USN_PAGE_BYTES) else {
-                break;
+                return ActivityMap::new();
             };
             let events = page.records.iter().filter_map(|rec| {
                 let parent_ref = rec.parent_id.as_reference()?;
@@ -198,7 +233,7 @@ impl UsnActivityReader {
                 Some((parent_ref, rec.reason, ts))
             });
             let batch = aggregate_usn_events(events, |parent_ref| {
-                index.resolve_project_root(parent_ref, &project_by_ref, &mut resolve_cache)
+                index.resolve_project_root(parent_ref, project_by_ref, &mut resolve_cache)
             });
             merge_activity_map(&mut latest_by_project, batch);
             if page.caught_up {
@@ -237,6 +272,13 @@ impl ActivityReader for UsnActivityReader {
         }
 
         combined
+    }
+
+    fn includes_usn_for_root(&self, root: &VerbatimPath) -> bool {
+        root.is_volume_root()
+            && self
+                .dir_indices
+                .contains_key(&root.drive_letter().to_ascii_uppercase())
     }
 }
 
@@ -372,5 +414,13 @@ mod tests {
             &CancellationToken::new(),
         );
         assert!(map.is_empty());
+    }
+
+    #[test]
+    fn includes_usn_for_root_only_matches_drive_letter_roots() {
+        let reader = UsnActivityReader::with_dir_index('C', DirParentIndex::default());
+        assert!(reader.includes_usn_for_root(&vp(r"\\?\C:\")));
+        assert!(!reader.includes_usn_for_root(&vp(r"\\?\C:\mnt\volB")));
+        assert!(!reader.includes_usn_for_root(&vp(r"\\?\D:\")));
     }
 }

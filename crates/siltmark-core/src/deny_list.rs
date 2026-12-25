@@ -4,6 +4,7 @@ use crate::path::{VerbatimPath, eq_ascii_ci_str, eq_ascii_ci_units};
 #[derive(Debug, Clone)]
 pub struct SystemDenyList {
     volume_relative_prefixes: Vec<Vec<u16>>,
+    volume_mount_roots: Vec<VerbatimPath>,
     absolute_prefixes: Vec<VerbatimPath>,
     protected_exact_roots: Vec<VerbatimPath>,
     self_exe: Option<VerbatimPath>,
@@ -33,10 +34,26 @@ impl SystemDenyList {
             .collect();
         Self {
             volume_relative_prefixes,
+            volume_mount_roots: Vec::new(),
             absolute_prefixes: Vec::new(),
             protected_exact_roots: Vec::new(),
             self_exe: None,
         }
+    }
+
+    /// Register non-drive-letter NTFS folder mount roots (for example `\\?\C:\mnt\volB`) so
+    /// volume-relative `INV-02` deny prefixes are also enforced under each mounted volume.
+    #[must_use]
+    pub fn with_volume_mount_roots(
+        mut self,
+        roots: impl IntoIterator<Item = VerbatimPath>,
+    ) -> Self {
+        for root in roots {
+            if !root.is_volume_root() && !self.volume_mount_roots.iter().any(|m| m.eq_ci(&root)) {
+                self.volume_mount_roots.push(root);
+            }
+        }
+        self
     }
 
     /// Add dynamic OS environment roots (for example `%SystemRoot%`, `%ProgramFiles%`,
@@ -65,16 +82,28 @@ impl SystemDenyList {
         self
     }
 
-    /// True if `path` falls inside a denied OS/system directory (excluding the `.git` guard).
-    pub fn is_system_denied(&self, path: &VerbatimPath) -> bool {
-        let rel = path.volume_relative_units();
+    fn is_volume_rel_denied(&self, rel: &[u16]) -> bool {
         for prefix in &self.volume_relative_prefixes {
             if rel_starts_with_component_ci(rel, prefix) {
                 return true;
             }
         }
-        if is_protected_users_appdata(rel) {
+        is_protected_users_appdata(rel)
+    }
+
+    /// True if `path` falls inside a denied OS/system directory (excluding the `.git` guard).
+    pub fn is_system_denied(&self, path: &VerbatimPath) -> bool {
+        if self.is_volume_rel_denied(path.volume_relative_units()) {
             return true;
+        }
+        for mount in &self.volume_mount_roots {
+            if path.starts_with_component_ci(mount)
+                && let Some(rel) = path.as_wide().get(mount.as_wide().len()..)
+                && !rel.is_empty()
+                && self.is_volume_rel_denied(rel)
+            {
+                return true;
+            }
         }
         self.absolute_prefixes
             .iter()
@@ -91,17 +120,43 @@ impl SystemDenyList {
         if path.is_volume_root() || self.is_denied(path) {
             return true;
         }
+        if self.volume_mount_roots.iter().any(|m| path.eq_ci(m)) {
+            return true;
+        }
         self.protected_exact_roots
             .iter()
             .any(|root| path.eq_ci(root))
     }
 
-    /// True if `dir` is a strict ancestor of any configured absolute denied prefix
-    /// (for example, a `safety.extra_deny_paths` entry nested inside an artifact directory).
+    /// True if `dir` is a strict ancestor of any hardcoded or configured denied prefix
+    /// (for example, a volume root, `\Users\*\AppData`, or a `safety.extra_deny_paths` entry
+    /// nested inside an artifact directory).
     pub fn contains_denied_prefix(&self, dir: &VerbatimPath) -> bool {
-        self.absolute_prefixes
+        if dir.is_volume_root() {
+            return true;
+        }
+        if is_ancestor_of_protected_users_appdata(dir.volume_relative_units()) {
+            return true;
+        }
+        for mount in &self.volume_mount_roots {
+            if dir.eq_ci(mount) || dir.is_strict_ancestor_of_ci(mount) {
+                return true;
+            }
+            if dir.starts_with_component_ci(mount)
+                && let Some(rel) = dir.as_wide().get(mount.as_wide().len()..)
+                && !rel.is_empty()
+                && is_ancestor_of_protected_users_appdata(rel)
+            {
+                return true;
+            }
+        }
+        self.protected_exact_roots
             .iter()
-            .any(|prefix| dir.is_strict_ancestor_of_ci(prefix))
+            .any(|root| dir.is_strict_ancestor_of_ci(root))
+            || self
+                .absolute_prefixes
+                .iter()
+                .any(|prefix| dir.is_strict_ancestor_of_ci(prefix))
     }
 
     /// True if `artifact_path` equals or is a strict ancestor of the running binary.
@@ -159,4 +214,31 @@ fn is_protected_users_appdata(rel: &[u16]) -> bool {
     } else {
         eq_ascii_ci_str(scope, "Roaming") && eq_ascii_ci_str(leaf, "Microsoft")
     }
+}
+
+fn is_ancestor_of_protected_users_appdata(rel: &[u16]) -> bool {
+    let mut parts = rel.split(|u| *u == u16::from(b'\\')).skip(1);
+    let Some(users) = parts.next() else {
+        return false;
+    };
+    if !eq_ascii_ci_str(users, "Users") {
+        return false;
+    }
+    // `\Users`
+    let Some(_username) = parts.next() else {
+        return true;
+    };
+    // `\Users\<any>`
+    let Some(appdata) = parts.next() else {
+        return true;
+    };
+    if !eq_ascii_ci_str(appdata, "AppData") {
+        return false;
+    }
+    // `\Users\<any>\AppData`
+    let Some(scope) = parts.next() else {
+        return true;
+    };
+    // `\Users\<any>\AppData\Local` or `\Users\<any>\AppData\Roaming`
+    parts.next().is_none() && (eq_ascii_ci_str(scope, "Local") || eq_ascii_ci_str(scope, "Roaming"))
 }

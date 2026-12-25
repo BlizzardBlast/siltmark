@@ -1,10 +1,12 @@
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use siltmark_core::{
-    CompressionAlgorithm, FileId, FileIdentity, SkipReason, VerbatimPath, VolumeIdentity,
+    CompressionAlgorithm, FileId, FileIdentity, SkipReason, SystemDenyList, VerbatimPath,
+    VolumeIdentity,
 };
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION,
@@ -24,7 +26,7 @@ use windows::Win32::Storage::FileSystem::{
     FileCompressionInfo, FileDispositionInfo, FileIdInfo, FileStandardInfo, FileStreamInfo,
     FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
     GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, OPEN_EXISTING,
+    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, GetVolumePathNameW, OPEN_EXISTING,
     SetFileInformationByHandle, VOLUME_NAME_DOS, WIN32_FIND_DATAW,
 };
 use windows::core::PCWSTR;
@@ -410,9 +412,54 @@ pub fn query_volume_fs_name(handle: &OwnedHandle) -> Result<String, u32> {
         .into_owned())
 }
 
+fn query_volume_mount_root(path: &VerbatimPath) -> Option<Vec<u16>> {
+    let dos_wide = to_wide_null(path.as_os_str());
+    let mut mount_buf = vec![0u16; dos_wide.len().max(260).saturating_add(4)];
+    #[allow(unsafe_code)]
+    // SAFETY: `dos_wide` is null-terminated; `mount_buf` is valid writable UTF-16 storage.
+    let ok = unsafe { GetVolumePathNameW(PCWSTR(dos_wide.as_ptr()), &mut mount_buf) };
+    if ok.is_err() {
+        return None;
+    }
+    let end = mount_buf.iter().position(|&c| c == 0)?;
+    if end == 0 {
+        return None;
+    }
+    mount_buf.truncate(end + 1);
+    Some(mount_buf)
+}
+
+/// Resolve the canonical volume mount root (`\\?\C:\` or `\\?\C:\mnt\volB`) for `path`.
+pub fn resolve_volume_mount_root(path: &VerbatimPath) -> Option<VerbatimPath> {
+    let wide = query_volume_mount_root(path)?;
+    let body = wide.strip_suffix(&[0]).unwrap_or(&wide);
+    let os = OsString::from_wide(body);
+    VerbatimPath::from_verbatim_os(&os).ok()
+}
+
+/// Augment `base` with any non-drive-root volume mount points resolved from `paths` so
+/// volume-relative `INV-02` deny rules apply on folder-mounted NTFS volumes.
+pub fn effective_deny_list<'a>(
+    base: &'a SystemDenyList,
+    paths: &[&VerbatimPath],
+) -> Cow<'a, SystemDenyList> {
+    let mounts: Vec<VerbatimPath> = paths
+        .iter()
+        .filter_map(|p| resolve_volume_mount_root(p))
+        .filter(|m| !m.is_volume_root())
+        .collect();
+    if mounts.is_empty() {
+        Cow::Borrowed(base)
+    } else {
+        Cow::Owned(base.clone().with_volume_mount_roots(mounts))
+    }
+}
+
 pub fn query_cluster_size(path: &VerbatimPath) -> u64 {
-    let root = format!(r"\\?\{}:\", path.drive_letter());
-    let wide = to_wide_null(OsStr::new(&root));
+    let wide = query_volume_mount_root(path).unwrap_or_else(|| {
+        let root = format!(r"\\?\{}:\", path.drive_letter());
+        to_wide_null(OsStr::new(&root))
+    });
     let mut sectors_per_cluster = 0u32;
     let mut bytes_per_sector = 0u32;
     let mut free_clusters = 0u32;
@@ -437,8 +484,8 @@ pub fn query_cluster_size(path: &VerbatimPath) -> u64 {
 }
 
 pub fn query_free_disk_bytes(path: &VerbatimPath) -> Result<u64, u32> {
-    let root = format!(r"\\?\{}:\", path.drive_letter());
-    let wide = to_wide_null(OsStr::new(&root));
+    // Pass the directory path directly so Win32 resolves NTFS folder mount points (`INV-12`).
+    let wide = to_wide_null(path.as_os_str());
     let mut free_available = 0u64;
     #[allow(unsafe_code)]
     // SAFETY: `wide` is null-terminated; `free_available` is a writable stack local.
@@ -700,4 +747,29 @@ pub fn validate_sub_dir(
         return Err(Some(SkipReason::VolumeBoundary));
     }
     Ok(final_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_deny_list_matches_volume_mount_root_kind() {
+        let tmp = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        let verbatim = VerbatimPath::from_verbatim_os(tmp.as_os_str()).unwrap();
+        let handle = open_pinned(
+            &verbatim,
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            true,
+        )
+        .unwrap();
+        let final_path = final_path_by_handle(&handle).unwrap();
+        drop(handle);
+
+        let mount = resolve_volume_mount_root(&final_path).expect("mount root must resolve");
+        let base = SystemDenyList::default_windows();
+        let eff = effective_deny_list(&base, &[&final_path]);
+        assert_eq!(matches!(eff, Cow::Borrowed(_)), mount.is_volume_root());
+    }
 }
