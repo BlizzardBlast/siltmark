@@ -45,7 +45,7 @@ jobs:
         shell: pwsh
         run: |
           $tree = cargo tree --locked | Out-String
-          foreach ($banned in @("windows-sys", "jwalk", "tokio", "ctrlc", "tempfile")) {
+          foreach ($banned in @("windows-sys", "jwalk", "crossbeam", "tokio", "ctrlc", "tempfile")) {
             if ($tree -match "(?m)\b$([regex]::Escape($banned)) v") {
               throw "Forbidden dependency detected in cargo tree: $banned"
             }
@@ -77,7 +77,8 @@ jobs:
           if ($report.schema_version -ne 1) {
             throw "Expected schema_version=1, got $($report.schema_version)"
           }
-          if ($report.artifacts.Count -lt 1 -or -not $report.artifacts[0].self_excluded) {
+          $selfExcluded = @($report.artifacts | Where-Object { $_.self_excluded })
+          if ($selfExcluded.Count -lt 1) {
             throw "Expected running binary's own target/ artifact to be marked self_excluded=true"
           }
           Write-Host "CLI smoke test passed."

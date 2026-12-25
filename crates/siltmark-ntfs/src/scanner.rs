@@ -498,6 +498,10 @@ fn measure_artifact_subtree(
                     continue;
                 }
                 if let Ok(sub) = cur_dir.join_segment(&entry.name) {
+                    if deny_list.is_denied(&sub) {
+                        *skipped.entry(SkipReason::DeniedSystemPath).or_insert(0) += 1;
+                        continue;
+                    }
                     stack.push((sub, None));
                 }
                 continue;

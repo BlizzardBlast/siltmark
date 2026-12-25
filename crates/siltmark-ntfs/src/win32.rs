@@ -6,13 +6,15 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use siltmark_core::path::eq_ascii_ci_units;
 use siltmark_core::{
-    CanonicalRootInfo, FileId, ScanError, SkipReason, SystemDenyList, VerbatimPath, VolumeIdentity,
+    CanonicalRootInfo, FileId, PathError, ScanError, SkipReason, SystemDenyList, VerbatimPath,
+    VolumeIdentity,
 };
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_LOCK_VIOLATION, ERROR_NO_MORE_FILES,
-    ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE, FILETIME, GetLastError,
-    HANDLE, INVALID_HANDLE_VALUE,
+    ERROR_NOT_SUPPORTED, ERROR_SHARING_VIOLATION, ERROR_USER_MAPPED_FILE, FILETIME, HANDLE,
+    INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::FileSystem::{
@@ -38,7 +40,7 @@ const DRIVE_FIXED: u32 = 3;
 
 /// Windows cloud-files reparse tags (`IO_REPARSE_TAG_CLOUD`..=`IO_REPARSE_TAG_CLOUD_F`).
 const IO_REPARSE_TAG_CLOUD_BASE: u32 = 0x9000_001A;
-const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0x0000_F000;
+const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0xFFFF_0FFF;
 
 /// 100-nanosecond intervals between 1601-01-01 (Win32 FILETIME epoch) and 1970-01-01 (Unix epoch).
 const FILETIME_UNIX_DIFF_100NS: u64 = 116_444_736_000_000_000;
@@ -101,7 +103,7 @@ pub const fn is_wof_tag(tag: u32) -> bool {
 }
 
 pub const fn is_cloud_tag(tag: u32) -> bool {
-    (tag & !IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD_BASE
+    (tag & IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD_BASE
 }
 
 fn owned_from_raw(raw: HANDLE) -> Option<OwnedHandle> {
@@ -125,6 +127,13 @@ fn win32_code_from_windows_err(err: &windows::core::Error) -> Option<u32> {
     } else {
         None
     }
+}
+
+fn windows_err_to_io(err: &windows::core::Error) -> io::Error {
+    win32_code_from_windows_err(err).map_or_else(
+        || io::Error::other(err.to_string()),
+        |code| io::Error::from_raw_os_error(code.cast_signed()),
+    )
 }
 
 fn map_open_error_to_skip(err: u32) -> SkipReason {
@@ -220,7 +229,7 @@ fn query_attr_tag(handle: &OwnedHandle) -> io::Result<FILE_ATTRIBUTE_TAG_INFO> {
             size,
         )
     };
-    res.map(|()| info).map_err(|_| win32_last_error())
+    res.map(|()| info).map_err(|err| windows_err_to_io(&err))
 }
 
 fn query_file_id(handle: &OwnedHandle) -> io::Result<FILE_ID_INFO> {
@@ -236,7 +245,7 @@ fn query_file_id(handle: &OwnedHandle) -> io::Result<FILE_ID_INFO> {
             size,
         )
     };
-    res.map(|()| info).map_err(|_| win32_last_error())
+    res.map(|()| info).map_err(|err| windows_err_to_io(&err))
 }
 
 fn query_standard_info(handle: &OwnedHandle) -> io::Result<FILE_STANDARD_INFO> {
@@ -252,7 +261,7 @@ fn query_standard_info(handle: &OwnedHandle) -> io::Result<FILE_STANDARD_INFO> {
             size,
         )
     };
-    res.map(|()| info).map_err(|_| win32_last_error())
+    res.map(|()| info).map_err(|err| windows_err_to_io(&err))
 }
 
 fn query_compression_info(handle: &OwnedHandle) -> Result<Option<u64>, io::Error> {
@@ -271,16 +280,13 @@ fn query_compression_info(handle: &OwnedHandle) -> Result<Option<u64>, io::Error
     match res {
         Ok(()) => Ok(Some(u64::try_from(info.CompressedFileSize).unwrap_or(0))),
         Err(err) => {
-            if let Some(code) = win32_code_from_windows_err(&err) {
-                if code == ERROR_INVALID_FUNCTION.0 || code == ERROR_NOT_SUPPORTED.0 {
-                    Ok(None)
-                } else {
-                    Err(io::Error::from_raw_os_error(
-                        i32::try_from(code).unwrap_or(1),
-                    ))
-                }
+            if matches!(
+                win32_code_from_windows_err(&err),
+                Some(code) if code == ERROR_INVALID_FUNCTION.0 || code == ERROR_NOT_SUPPORTED.0
+            ) {
+                Ok(None)
             } else {
-                Err(io::Error::other(err.to_string()))
+                Err(windows_err_to_io(&err))
             }
         }
     }
@@ -300,7 +306,7 @@ fn query_volume_fs_name(handle: &OwnedHandle) -> io::Result<String> {
             Some(&mut fs_buf),
         )
     };
-    res.map_err(|_| win32_last_error())?;
+    res.map_err(|err| windows_err_to_io(&err))?;
     let end = fs_buf.iter().position(|c| *c == 0).unwrap_or(fs_buf.len());
     Ok(OsString::from_wide(fs_buf.get(..end).unwrap_or(&[]))
         .to_string_lossy()
@@ -326,40 +332,102 @@ fn query_cluster_size(root: &VerbatimPath) -> u64 {
         )
     };
     if ok.is_ok() {
-        u64::from(sectors_per_cluster)
-            .saturating_mul(u64::from(bytes_per_sector))
-            .max(512)
+        let size = u64::from(sectors_per_cluster).saturating_mul(u64::from(bytes_per_sector));
+        if size > 0 { size } else { 4_096 }
     } else {
         4_096
     }
 }
 
-fn ensure_verbatim_for_create_file(full: Vec<u16>) -> Vec<u16> {
-    let is_local_drive = full.len() >= 3
-        && full
-            .first()
-            .and_then(|c| u8::try_from(*c).ok())
-            .is_some_and(|b| b.is_ascii_alphabetic())
-        && full.get(1) == Some(&u16::from(b':'))
-        && full.get(2) == Some(&u16::from(b'\\'));
-    if !is_local_drive {
-        return full;
+/// Validate that a resolved UTF-16 path refers to a local drive (`X:\...` or `\\?\X:\...`)
+/// BEFORE issuing `CreateFileW`, preventing outbound SMB/UNC connections or device access.
+fn validate_and_prefix_local_drive(path: &Path, full: Vec<u16>) -> Result<Vec<u16>, ScanError> {
+    let body = full.strip_suffix(&[0]).unwrap_or(&full);
+    let is_sep = |u: u16| u == u16::from(b'\\') || u == u16::from(b'/');
+    let is_ascii_alpha = |u: u16| u8::try_from(u).is_ok_and(|b| b.is_ascii_alphabetic());
+
+    // Reject Win32 device namespace paths (`\\.\...`).
+    if body.starts_with(&[
+        u16::from(b'\\'),
+        u16::from(b'\\'),
+        u16::from(b'.'),
+        u16::from(b'\\'),
+    ]) {
+        return Err(ScanError::InvalidPath {
+            path: path.to_path_buf(),
+            source: PathError::DevicePathNotSupported,
+        });
     }
-    let mut out = Vec::with_capacity(full.len() + 4);
-    out.extend_from_slice(&[
+
+    // Allow already-verbatim local drive paths `\\?\X:\...`, rejecting `\\?\UNC\...`.
+    let verbatim_prefix = [
         u16::from(b'\\'),
         u16::from(b'\\'),
         u16::from(b'?'),
         u16::from(b'\\'),
-    ]);
+    ];
+    if body.starts_with(&verbatim_prefix) {
+        let rest = body.get(4..).unwrap_or(&[]);
+        let unc_tag = [
+            u16::from(b'U'),
+            u16::from(b'N'),
+            u16::from(b'C'),
+            u16::from(b'\\'),
+        ];
+        if rest
+            .get(..4)
+            .is_some_and(|head| eq_ascii_ci_units(head, &unc_tag))
+        {
+            return Err(ScanError::InvalidPath {
+                path: path.to_path_buf(),
+                source: PathError::UncNotSupported,
+            });
+        }
+        let is_valid_drive = rest.first().is_some_and(|u| is_ascii_alpha(*u))
+            && rest.get(1) == Some(&u16::from(b':'))
+            && rest.get(2) == Some(&u16::from(b'\\'));
+        if is_valid_drive {
+            return Ok(full);
+        }
+        return Err(ScanError::InvalidPath {
+            path: path.to_path_buf(),
+            source: PathError::MissingVerbatimPrefix,
+        });
+    }
+
+    // Reject UNC and mixed-slash UNC prefixes (`\\`, `//`, `\/`, `/\`).
+    if let (Some(&first), Some(&second)) = (body.first(), body.get(1))
+        && is_sep(first)
+        && is_sep(second)
+    {
+        return Err(ScanError::InvalidPath {
+            path: path.to_path_buf(),
+            source: PathError::UncNotSupported,
+        });
+    }
+
+    // Accept local drive paths `X:\...` and prepend `\\?\`.
+    let is_local_drive = body.len() >= 3
+        && body.first().is_some_and(|u| is_ascii_alpha(*u))
+        && body.get(1) == Some(&u16::from(b':'))
+        && body.get(2) == Some(&u16::from(b'\\'));
+    if !is_local_drive {
+        return Err(ScanError::InvalidPath {
+            path: path.to_path_buf(),
+            source: PathError::MissingVerbatimPrefix,
+        });
+    }
+
+    let mut out = Vec::with_capacity(full.len() + 4);
+    out.extend_from_slice(&verbatim_prefix);
     out.extend_from_slice(&full);
-    out
+    Ok(out)
 }
 
 /// Canonicalize a directory root using a pinned handle (`INV-03`, `INV-04`, `INV-06`, `INV-09`).
-/// Rejects reparse-point roots cleanly.
+/// Rejects UNC/device paths before opening and rejects reparse-point roots cleanly.
 pub fn canonicalize_dir_root(path: &Path) -> Result<CanonicalRootInfo, ScanError> {
-    let full = ensure_verbatim_for_create_file(full_path_name_wide(path)?);
+    let full = validate_and_prefix_local_drive(path, full_path_name_wide(path)?)?;
     #[allow(unsafe_code)]
     // SAFETY: `full` is null-terminated; opens metadata-only handle without traversing reparse points.
     let raw = unsafe {
@@ -373,9 +441,9 @@ pub fn canonicalize_dir_root(path: &Path) -> Result<CanonicalRootInfo, ScanError
             None,
         )
     }
-    .map_err(|_| ScanError::RootAccess {
+    .map_err(|err| ScanError::RootAccess {
         path: path.to_path_buf(),
-        source: win32_last_error(),
+        source: windows_err_to_io(&err),
     })?;
     let handle = owned_from_raw(raw).ok_or_else(|| ScanError::RootAccess {
         path: path.to_path_buf(),
@@ -415,8 +483,9 @@ pub fn canonicalize_dir_root(path: &Path) -> Result<CanonicalRootInfo, ScanError
 }
 
 /// Canonicalize a file path (for example `current_exe()`) via a pinned handle.
+/// Rejects UNC/device paths before opening.
 pub fn canonicalize_file_path(path: &Path) -> Result<VerbatimPath, ScanError> {
-    let full = ensure_verbatim_for_create_file(full_path_name_wide(path)?);
+    let full = validate_and_prefix_local_drive(path, full_path_name_wide(path)?)?;
     #[allow(unsafe_code)]
     // SAFETY: `full` is null-terminated; opens metadata-only handle.
     let raw = unsafe {
@@ -430,9 +499,9 @@ pub fn canonicalize_file_path(path: &Path) -> Result<VerbatimPath, ScanError> {
             None,
         )
     }
-    .map_err(|_| ScanError::RootAccess {
+    .map_err(|err| ScanError::RootAccess {
         path: path.to_path_buf(),
-        source: win32_last_error(),
+        source: windows_err_to_io(&err),
     })?;
     let handle = owned_from_raw(raw).ok_or_else(|| ScanError::RootAccess {
         path: path.to_path_buf(),
@@ -467,11 +536,16 @@ pub fn read_dir_entries(dir: &VerbatimPath) -> Result<Vec<Win32DirEntry>, ScanEr
     };
     let handle = match raw {
         Ok(h) if !h.is_invalid() && !h.0.is_null() => FindHandle(h),
-        _ => {
-            let source = win32_last_error();
+        Ok(_) => {
             return Err(ScanError::ReadDir {
                 path: dir.as_path().to_path_buf(),
-                source,
+                source: io::Error::other("FindFirstFileExW returned an invalid handle"),
+            });
+        }
+        Err(err) => {
+            return Err(ScanError::ReadDir {
+                path: dir.as_path().to_path_buf(),
+                source: windows_err_to_io(&err),
             });
         }
     };
@@ -484,16 +558,13 @@ pub fn read_dir_entries(dir: &VerbatimPath) -> Result<Vec<Win32DirEntry>, ScanEr
         #[allow(unsafe_code)]
         // SAFETY: `handle.0` is a live search handle from `FindFirstFileExW`.
         let next = unsafe { FindNextFileW(handle.0, &raw mut data) };
-        if next.is_err() {
-            #[allow(unsafe_code)]
-            // SAFETY: Immediately inspect Win32 error code after `FindNextFileW`.
-            let code = unsafe { GetLastError().0 };
-            if code == ERROR_NO_MORE_FILES.0 {
+        if let Err(err) = next {
+            if win32_code_from_windows_err(&err) == Some(ERROR_NO_MORE_FILES.0) {
                 break;
             }
             return Err(ScanError::ReadDir {
                 path: dir.as_path().to_path_buf(),
-                source: io::Error::from_raw_os_error(i32::try_from(code).unwrap_or(1)),
+                source: windows_err_to_io(&err),
             });
         }
     }
@@ -706,7 +777,11 @@ pub(crate) fn unix_nanos_to_system_time(nanos: i128) -> Option<SystemTime> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_cloud_tag;
+    use std::path::Path;
+
+    use siltmark_core::{PathError, ScanError};
+
+    use super::{canonicalize_dir_root, canonicalize_file_path, is_cloud_tag};
 
     #[test]
     fn cloud_tag_matches_only_cloud_reparse_family() {
@@ -716,5 +791,54 @@ mod tests {
         assert!(!is_cloud_tag(0x9000_1020));
         assert!(!is_cloud_tag(0x8000_0017));
         assert!(!is_cloud_tag(0xA000_0003));
+    }
+
+    #[test]
+    fn canonicalize_rejects_unc_and_device_paths_before_open() {
+        for raw in [
+            r"\\server\share",
+            "//server/share",
+            r"\/server\share",
+            r"/\server/share",
+            r"\\?\UNC\server\share",
+        ] {
+            let p = Path::new(raw);
+            assert!(
+                matches!(
+                    canonicalize_dir_root(p),
+                    Err(ScanError::InvalidPath {
+                        source: PathError::UncNotSupported,
+                        ..
+                    })
+                ),
+                "expected UncNotSupported for dir {raw}"
+            );
+            assert!(
+                matches!(
+                    canonicalize_file_path(p),
+                    Err(ScanError::InvalidPath {
+                        source: PathError::UncNotSupported,
+                        ..
+                    })
+                ),
+                "expected UncNotSupported for file {raw}"
+            );
+        }
+
+        let dev = Path::new(r"\\.\CON");
+        assert!(matches!(
+            canonicalize_dir_root(dev),
+            Err(ScanError::InvalidPath {
+                source: PathError::DevicePathNotSupported,
+                ..
+            })
+        ));
+        assert!(matches!(
+            canonicalize_file_path(dev),
+            Err(ScanError::InvalidPath {
+                source: PathError::DevicePathNotSupported,
+                ..
+            })
+        ));
     }
 }

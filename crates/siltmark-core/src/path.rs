@@ -197,10 +197,9 @@ impl VerbatimPath {
 
     /// True if any path component matches `name` ASCII case-insensitively.
     pub fn has_component_ci(&self, name: &str) -> bool {
-        let target: Vec<u16> = name.encode_utf16().collect();
         self.volume_relative_units()
             .split(|u| *u == BACKSLASH)
-            .any(|seg| !seg.is_empty() && eq_ascii_ci_units(seg, &target))
+            .any(|seg| !seg.is_empty() && eq_ascii_ci_str(seg, name))
     }
 
     /// Returns the parent directory, or `None` if `self` is a volume root.
@@ -277,6 +276,27 @@ impl fmt::Display for VerbatimPath {
         let (s, _) = self.display_dos_lossy();
         f.write_str(&s)
     }
+}
+
+/// Zero-allocation ASCII case-insensitive comparison between a UTF-16 slice and a `&str`.
+pub fn eq_ascii_ci_str(units: &[u16], expected: &str) -> bool {
+    if expected.is_ascii() {
+        return units.len() == expected.len()
+            && units
+                .iter()
+                .zip(expected.bytes())
+                .all(|(u, b)| ascii_lower_u16(*u) == u16::from(b.to_ascii_lowercase()));
+    }
+    let mut iter = expected.encode_utf16();
+    for &u in units {
+        let Some(e) = iter.next() else {
+            return false;
+        };
+        if ascii_lower_u16(u) != ascii_lower_u16(e) {
+            return false;
+        }
+    }
+    iter.next().is_none()
 }
 
 /// ASCII case-insensitive comparison over UTF-16 code units (preserves non-ASCII code units).

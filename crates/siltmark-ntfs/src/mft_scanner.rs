@@ -497,6 +497,8 @@ fn detect_scoped_artifacts(
 ) -> DetectionOutput {
     let mut resolved_paths: HashMap<u64, Option<VerbatimPath>> = HashMap::new();
     resolved_paths.insert(root_ref, Some(root_path.clone()));
+    let mut blocked_ancestor_cache: HashMap<u64, bool> = HashMap::new();
+    blocked_ancestor_cache.insert(root_ref, false);
 
     let mut dir_refs: Vec<u64> = topology.dir_table.keys().copied().collect();
     dir_refs.sort_unstable();
@@ -515,12 +517,18 @@ fn detect_scoped_artifacts(
         };
         if node.is_reparse || node.is_cloud {
             blocked_dirs.insert(dir_ref);
+            blocked_ancestor_cache.insert(dir_ref, true);
             if let Some(parent_path) = resolve_dir_path(
                 node.parent_reference,
                 &topology.dir_table,
                 &mut resolved_paths,
             ) && in_scope(&parent_path, scope_roots)
-                && !has_blocked_ancestor(node.parent_reference, root_ref, &topology.dir_table)
+                && !has_blocked_ancestor(
+                    node.parent_reference,
+                    root_ref,
+                    &topology.dir_table,
+                    &mut blocked_ancestor_cache,
+                )
                 && !deny_list.is_denied(&parent_path)
             {
                 let reason = if node.is_cloud {
@@ -532,8 +540,14 @@ fn detect_scoped_artifacts(
             }
             continue;
         }
-        if has_blocked_ancestor(node.parent_reference, root_ref, &topology.dir_table) {
+        if has_blocked_ancestor(
+            node.parent_reference,
+            root_ref,
+            &topology.dir_table,
+            &mut blocked_ancestor_cache,
+        ) {
             blocked_dirs.insert(dir_ref);
+            blocked_ancestor_cache.insert(dir_ref, true);
             continue;
         }
         let Some(dir_path) = resolve_dir_path(dir_ref, &topology.dir_table, &mut resolved_paths)
@@ -953,22 +967,37 @@ fn has_blocked_ancestor(
     start_parent_ref: u64,
     root_ref: u64,
     dir_table: &HashMap<u64, DirNode>,
+    cache: &mut HashMap<u64, bool>,
 ) -> bool {
+    if let Some(&cached) = cache.get(&start_parent_ref) {
+        return cached;
+    }
+    let mut chain = Vec::new();
     let mut visiting = HashSet::new();
     let mut cur = start_parent_ref;
-    while cur != root_ref {
+    let blocked = loop {
+        if let Some(&cached) = cache.get(&cur) {
+            break cached;
+        }
+        if cur == root_ref {
+            break false;
+        }
         if !visiting.insert(cur) {
-            return true;
+            break true;
         }
         let Some(node) = dir_table.get(&cur) else {
-            return false;
+            break false;
         };
+        chain.push(cur);
         if node.is_reparse || node.is_cloud {
-            return true;
+            break true;
         }
         cur = node.parent_reference;
+    };
+    for id in chain {
+        cache.insert(id, blocked);
     }
-    false
+    blocked
 }
 
 fn resolve_dir_artifact(

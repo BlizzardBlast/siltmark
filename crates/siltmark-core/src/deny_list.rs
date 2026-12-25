@@ -1,4 +1,4 @@
-use crate::path::{VerbatimPath, eq_ascii_ci_units};
+use crate::path::{VerbatimPath, eq_ascii_ci_str, eq_ascii_ci_units};
 
 /// Hardcoded OS/system deny list (`INV-02`) plus dynamic env roots and ancestor self-exclusion.
 #[derive(Debug, Clone)]
@@ -96,6 +96,14 @@ impl SystemDenyList {
             .any(|root| path.eq_ci(root))
     }
 
+    /// True if `dir` is a strict ancestor of any configured absolute denied prefix
+    /// (for example, a `safety.extra_deny_paths` entry nested inside an artifact directory).
+    pub fn contains_denied_prefix(&self, dir: &VerbatimPath) -> bool {
+        self.absolute_prefixes
+            .iter()
+            .any(|prefix| dir.is_strict_ancestor_of_ci(prefix))
+    }
+
     /// True if `artifact_path` equals or is a strict ancestor of the running binary.
     ///
     /// During `cargo run`, this excludes `...\siltmark\target` (not just `...\target\debug`).
@@ -151,9 +159,4 @@ fn is_protected_users_appdata(rel: &[u16]) -> bool {
     } else {
         eq_ascii_ci_str(scope, "Roaming") && eq_ascii_ci_str(leaf, "Microsoft")
     }
-}
-
-fn eq_ascii_ci_str(units: &[u16], expected: &str) -> bool {
-    let target: Vec<u16> = expected.encode_utf16().collect();
-    eq_ascii_ci_units(units, &target)
 }

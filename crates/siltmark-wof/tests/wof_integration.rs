@@ -566,3 +566,43 @@ fn purge_trash_rejects_long_path_without_permanent_fallback() {
         "long-path TrashUnavailable must NEVER fall back to permanent delete"
     );
 }
+
+#[test]
+fn purge_trash_refuses_artifact_containing_denied_prefix() {
+    use siltmark_wof::win32_fs::final_path_by_handle;
+    use windows::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+    let tmp = TestTempDir::new("trash_denied_descendant");
+    let artifact = tmp.0.join("target");
+    let keep = artifact.join("keep");
+    fs::create_dir_all(&keep).unwrap();
+    let keep_file = keep.join("important.txt");
+    fs::write(&keep_file, b"keep me").unwrap();
+
+    // Canonicalize via handle so CI 8.3 temp paths (RUNNER~1) match `final_path_by_handle`.
+    let keep_vp = TestTempDir::verbatim(&keep);
+    let handle = open_pinned(
+        &keep_vp,
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        true,
+    )
+    .unwrap();
+    let keep_canon = final_path_by_handle(&handle).unwrap();
+    drop(handle);
+
+    let deny = SystemDenyList::default_windows().with_absolute_prefixes([keep_canon]);
+    let backend = Win32PurgeBackend::new(deny);
+    let err = backend
+        .purge_dir_detailed(
+            &TestTempDir::verbatim(&artifact),
+            PurgeMode::Trash,
+            &CancellationToken::new(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, PurgeError::Skipped(SkipReason::DeniedSystemPath)),
+        "expected DeniedSystemPath for trash with denied descendant, got: {err:?}"
+    );
+    assert!(keep_file.exists(), "protected nested file must survive");
+}
