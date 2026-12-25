@@ -230,11 +230,13 @@ impl WofCompactionBackend {
                 return Ok(());
             }
             let expansion = report.logical_bytes.saturating_sub(report.allocated_bytes);
-            let drive = dir.drive_letter();
+            // Group by resolved handle path so `subst` drive aliases share volume headroom.
+            let resolved = report.root.as_ref().unwrap_or(dir);
+            let drive = resolved.drive_letter();
             expansion_by_drive
                 .entry(drive)
                 .and_modify(|(_, sum)| *sum = sum.saturating_add(expansion))
-                .or_insert_with(|| (dir.clone(), expansion));
+                .or_insert_with(|| (resolved.clone(), expansion));
         }
 
         if cancel.is_cancelled() {

@@ -778,7 +778,7 @@ dependencies = [
 
 [[package]]
 name = "siltmark-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "clap",
  "crossterm",
@@ -793,14 +793,14 @@ dependencies = [
 
 [[package]]
 name = "siltmark-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "siltmark-ntfs"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "ntfs-reader",
  "rayon",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "siltmark-wof"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "rayon",
  "siltmark-core",

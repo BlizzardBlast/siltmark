@@ -78,7 +78,7 @@ fn read_project_activity(
 
     let mut source_time: Option<SystemTime> = None;
     let mut visited = 0usize;
-    scan_shallow_source(root, 0, &mut visited, &mut source_time, cancel);
+    scan_shallow_source(root, 0, &mut visited, &mut source_time, deny_list, cancel);
 
     // Return the most recent signal, preferring `GitMetadata` on ties so uncommitted WIP
     // edits in `src/` always keep a project classified as `Active`.
@@ -207,6 +207,7 @@ fn scan_shallow_source(
     depth: usize,
     visited: &mut usize,
     latest: &mut Option<SystemTime>,
+    deny_list: &SystemDenyList,
     cancel: &CancellationToken,
 ) {
     if cancel.is_cancelled() || *visited >= MAX_SOURCE_FILES || depth > MAX_SOURCE_DEPTH {
@@ -229,8 +230,9 @@ fn scan_shallow_source(
             if depth < MAX_SOURCE_DEPTH
                 && !is_ignored_dir(&name_lossy)
                 && let Ok(sub) = dir.join_segment(&entry.name)
+                && !deny_list.is_denied(&sub)
             {
-                scan_shallow_source(&sub, depth + 1, visited, latest, cancel);
+                scan_shallow_source(&sub, depth + 1, visited, latest, deny_list, cancel);
             }
             continue;
         }
