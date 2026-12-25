@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
 mod cli;
+mod config;
 mod exit;
 mod output;
+mod tui;
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -23,6 +25,7 @@ use siltmark_ntfs::{
 use siltmark_wof::{Win32PurgeBackend, WofCompactionBackend};
 
 use crate::cli::{Cli, Command, CompactArgs, DecompressArgs, InspectArgs, PurgeArgs, ScanArgs};
+use crate::config::UserConfig;
 use crate::exit::{ExitContext, determine_exit_code};
 
 fn main() -> ExitCode {
@@ -45,12 +48,24 @@ fn main() -> ExitCode {
         }
     };
 
+    let config = match config::load_config(cli.config.as_deref()) {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "error: {err}");
+            return determine_exit_code(ExitContext {
+                invalid_args: true,
+                ..ExitContext::default()
+            });
+        }
+    };
+
     match cli.command {
-        Command::Scan(args) => run_scan(&args),
-        Command::Inspect(args) => run_inspect(&args),
-        Command::Compact(args) => run_compact(&args),
-        Command::Decompress(args) => run_decompress(&args),
-        Command::Purge(args) => run_purge(&args),
+        Command::Scan(args) => run_scan(&args, &config),
+        Command::Inspect(args) => run_inspect(&args, &config),
+        Command::Compact(args) => run_compact(&args, &config),
+        Command::Decompress(args) => run_decompress(&args, &config),
+        Command::Purge(args) => run_purge(&args, &config),
+        Command::Ui(args) => tui::run_ui(&args, &config),
     }
 }
 
@@ -142,15 +157,17 @@ fn setup_cancel() -> CancellationToken {
     cancel
 }
 
-fn run_scan(args: &ScanArgs) -> ExitCode {
+fn run_scan(args: &ScanArgs, config: &UserConfig) -> ExitCode {
     let cancel = setup_cancel();
-    let deny_list = build_deny_list();
+    let deny_list = build_deny_list(config);
     let snapshot = match execute_scan(
         &args.paths,
         args.mft,
-        args.ecosystem.as_deref(),
-        args.min_size,
-        args.min_age,
+        args.ecosystem
+            .as_deref()
+            .or(config.defaults.ecosystems.as_deref()),
+        args.min_size.or(config.defaults.min_size),
+        args.min_age.or(config.defaults.min_age),
         &deny_list,
         &cancel,
     ) {
@@ -185,9 +202,9 @@ fn run_scan(args: &ScanArgs) -> ExitCode {
     })
 }
 
-fn run_inspect(args: &InspectArgs) -> ExitCode {
+fn run_inspect(args: &InspectArgs, config: &UserConfig) -> ExitCode {
     let cancel = setup_cancel();
-    let deny_list = build_deny_list();
+    let deny_list = build_deny_list(config);
     let canonicalizer = Win32PathCanonicalizer;
     let info = match canonicalizer.canonicalize_dir(&args.dir) {
         Ok(i) => i,
@@ -247,14 +264,26 @@ fn run_inspect(args: &InspectArgs) -> ExitCode {
     })
 }
 
-fn run_compact(args: &CompactArgs) -> ExitCode {
+fn run_compact(args: &CompactArgs, config: &UserConfig) -> ExitCode {
     let cancel = setup_cancel();
-    let deny_list = build_deny_list();
+    let deny_list = build_deny_list(config);
+    let algo = args.algo.or(config.defaults.algo).unwrap_or_default();
+    let recompress = args.recompress || config.defaults.recompress;
+    let include_hardlinks = args.include_hardlinks || config.defaults.include_hardlinks;
+    let include_unknown_dormancy =
+        args.include_unknown_dormancy || config.defaults.include_unknown_dormancy;
+    let min_size = args.min_size.or(config.defaults.min_size);
+    let min_age = args.min_age.or(config.defaults.min_age);
+    let threads = args.threads.or(config.defaults.threads);
+    let ecosystems = args
+        .ecosystem
+        .as_deref()
+        .or(config.defaults.ecosystems.as_deref());
     let snapshot = match execute_scan(
         &args.paths,
         args.mft,
-        args.ecosystem.as_deref(),
-        args.min_size,
+        ecosystems,
+        min_size,
         None,
         &deny_list,
         &cancel,
@@ -264,14 +293,14 @@ fn run_compact(args: &CompactArgs) -> ExitCode {
     };
 
     let action = ActionKind::Compact {
-        algo: args.algo,
-        recompress: args.recompress,
-        include_hardlinks: args.include_hardlinks,
+        algo,
+        recompress,
+        include_hardlinks,
     };
     let policy = PlanPolicy {
         action,
-        min_age_days: args.min_age,
-        include_unknown_dormancy: args.include_unknown_dormancy,
+        min_age_days: min_age,
+        include_unknown_dormancy,
     };
     let plan = ActionPlanner::plan(&snapshot, &policy);
     for warn in &snapshot.warnings {
@@ -305,10 +334,10 @@ fn run_compact(args: &CompactArgs) -> ExitCode {
         }
         match backend.compact_dir(
             &planned.path,
-            args.algo,
-            args.recompress,
-            args.include_hardlinks,
-            args.threads,
+            algo,
+            recompress,
+            include_hardlinks,
+            threads,
             &cancel,
         ) {
             Ok(outcome) => {
@@ -356,14 +385,23 @@ fn run_compact(args: &CompactArgs) -> ExitCode {
     })
 }
 
-fn run_decompress(args: &DecompressArgs) -> ExitCode {
+fn run_decompress(args: &DecompressArgs, config: &UserConfig) -> ExitCode {
     let cancel = setup_cancel();
-    let deny_list = build_deny_list();
+    let deny_list = build_deny_list(config);
+    let include_unknown_dormancy =
+        args.include_unknown_dormancy || config.defaults.include_unknown_dormancy;
+    let min_size = args.min_size.or(config.defaults.min_size);
+    let min_age = args.min_age.or(config.defaults.min_age);
+    let threads = args.threads.or(config.defaults.threads);
+    let ecosystems = args
+        .ecosystem
+        .as_deref()
+        .or(config.defaults.ecosystems.as_deref());
     let snapshot = match execute_scan(
         &args.paths,
         args.mft,
-        args.ecosystem.as_deref(),
-        args.min_size,
+        ecosystems,
+        min_size,
         None,
         &deny_list,
         &cancel,
@@ -375,8 +413,8 @@ fn run_decompress(args: &DecompressArgs) -> ExitCode {
     let action = ActionKind::Decompress;
     let policy = PlanPolicy {
         action,
-        min_age_days: args.min_age,
-        include_unknown_dormancy: args.include_unknown_dormancy,
+        min_age_days: min_age,
+        include_unknown_dormancy,
     };
     let plan = ActionPlanner::plan(&snapshot, &policy);
     for warn in &snapshot.warnings {
@@ -418,7 +456,7 @@ fn run_decompress(args: &DecompressArgs) -> ExitCode {
             cancelled = true;
             break;
         }
-        match backend.decompress_dir_after_headroom_check(&planned.path, args.threads, &cancel) {
+        match backend.decompress_dir_after_headroom_check(&planned.path, threads, &cancel) {
             Ok(outcome) => {
                 if outcome.cancelled {
                     cancelled = true;
@@ -464,14 +502,22 @@ fn run_decompress(args: &DecompressArgs) -> ExitCode {
     })
 }
 
-fn run_purge(args: &PurgeArgs) -> ExitCode {
+fn run_purge(args: &PurgeArgs, config: &UserConfig) -> ExitCode {
     let cancel = setup_cancel();
-    let deny_list = build_deny_list();
+    let deny_list = build_deny_list(config);
+    let include_unknown_dormancy =
+        args.include_unknown_dormancy || config.defaults.include_unknown_dormancy;
+    let min_size = args.min_size.or(config.defaults.min_size);
+    let min_age = args.min_age.or(config.defaults.min_age);
+    let ecosystems = args
+        .ecosystem
+        .as_deref()
+        .or(config.defaults.ecosystems.as_deref());
     let snapshot = match execute_scan(
         &args.paths,
         args.mft,
-        args.ecosystem.as_deref(),
-        args.min_size,
+        ecosystems,
+        min_size,
         None,
         &deny_list,
         &cancel,
@@ -488,8 +534,8 @@ fn run_purge(args: &PurgeArgs) -> ExitCode {
     let action = ActionKind::Purge { mode };
     let policy = PlanPolicy {
         action,
-        min_age_days: args.min_age,
-        include_unknown_dormancy: args.include_unknown_dormancy,
+        min_age_days: min_age,
+        include_unknown_dormancy,
     };
     let plan = ActionPlanner::plan(&snapshot, &policy);
     for warn in &snapshot.warnings {
@@ -617,7 +663,7 @@ fn has_partial_failure(skipped: &BTreeMap<SkipReason, u64>) -> bool {
         .any(|(reason, count)| *count > 0 && reason.is_partial_failure())
 }
 
-fn build_deny_list() -> SystemDenyList {
+fn build_deny_list(config: &UserConfig) -> SystemDenyList {
     let canonicalizer = Win32PathCanonicalizer;
     let mut deny = SystemDenyList::default_windows();
 
@@ -633,6 +679,23 @@ fn build_deny_list() -> SystemDenyList {
     .map(|info| info.path)
     .collect();
     deny = deny.with_absolute_prefixes(env_prefixes);
+
+    let mut extra_prefixes = Vec::new();
+    for raw in &config.safety.extra_deny_paths {
+        match canonicalizer.canonicalize_dir(raw) {
+            Ok(info) => extra_prefixes.push(info.path),
+            Err(err) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "warning: ignoring invalid safety.extra_deny_paths entry '{}': {err}",
+                    raw.display()
+                );
+            }
+        }
+    }
+    if !extra_prefixes.is_empty() {
+        deny = deny.with_absolute_prefixes(extra_prefixes);
+    }
 
     if let Some(profile) = std::env::var_os("USERPROFILE")
         && let Ok(info) = canonicalizer.canonicalize_dir(profile.as_ref())

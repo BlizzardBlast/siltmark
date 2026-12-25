@@ -11,6 +11,10 @@ use siltmark_core::{CompressionAlgorithm, Ecosystem};
     about = "Windows-native developer build artifact scanner and WOF compactor"
 )]
 pub struct Cli {
+    /// Load user config from an explicit TOML path (defaults to %APPDATA%\siltmark\config.toml)
+    #[arg(long, global = true, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -27,6 +31,8 @@ pub enum Command {
     Decompress(DecompressArgs),
     /// Purge build artifacts to Recycle Bin or permanently (dry-run by default)
     Purge(PurgeArgs),
+    /// Launch the interactive terminal UI (read-only until explicit confirmation)
+    Ui(UiArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -75,9 +81,9 @@ pub struct CompactArgs {
     #[arg(long)]
     pub mft: bool,
 
-    /// WOF compression algorithm (lzx, xpress16k, xpress8k, xpress4k)
-    #[arg(long, default_value_t = CompressionAlgorithm::Lzx)]
-    pub algo: CompressionAlgorithm,
+    /// WOF compression algorithm (lzx, xpress16k, xpress8k, xpress4k; defaults to config or lzx)
+    #[arg(long)]
+    pub algo: Option<CompressionAlgorithm>,
 
     /// Minimum allocated artifact size (e.g., 50MB, 1GiB, 4096B)
     #[arg(long, value_parser = parse_human_size)]
@@ -208,6 +214,36 @@ pub struct PurgeArgs {
     /// Emit strictly valid `schema_version=1` JSON to stdout
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct UiArgs {
+    /// Directories to scan (defaults to '.' in walk mode)
+    pub paths: Vec<PathBuf>,
+
+    /// Use elevated raw $MFT scanning (requires Administrator)
+    #[arg(long)]
+    pub mft: bool,
+
+    /// Minimum allocated artifact size (e.g., 50MB, 1GiB, 4096B)
+    #[arg(long, value_parser = parse_human_size)]
+    pub min_size: Option<u64>,
+
+    /// Minimum project dormancy age (e.g., 7d, 2w, 48h)
+    #[arg(long, value_parser = parse_human_duration_days)]
+    pub min_age: Option<u64>,
+
+    /// Comma-separated ecosystem filter (rust,node,python,dotnet,java,cpp,flutter,zig)
+    #[arg(long, value_parser = parse_ecosystem_csv)]
+    pub ecosystem: Option<Vec<Ecosystem>>,
+
+    /// Default WOF compression algorithm for TUI compaction (lzx, xpress16k, xpress8k, xpress4k)
+    #[arg(long)]
+    pub algo: Option<CompressionAlgorithm>,
+
+    /// Worker thread count for parallel compaction/decompression
+    #[arg(long, value_parser = parse_positive_threads)]
+    pub threads: Option<usize>,
 }
 
 /// Parse a strictly positive thread count (`>= 1`).

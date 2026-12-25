@@ -29,7 +29,9 @@ impl Drop for TempDir {
 }
 
 fn bin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_siltmark"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_siltmark"));
+    cmd.env_remove("APPDATA");
+    cmd
 }
 
 #[test]
