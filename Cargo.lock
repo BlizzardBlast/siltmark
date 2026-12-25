@@ -221,6 +221,7 @@ dependencies = [
  "serde_json",
  "siltmark-core",
  "siltmark-ntfs",
+ "siltmark-wof",
 ]
 
 [[package]]
@@ -245,8 +246,9 @@ dependencies = [
 name = "siltmark-wof"
 version = "0.1.0"
 dependencies = [
+ "rayon",
  "siltmark-core",
- "thiserror",
+ "windows",
 ]
 
 [[package]]

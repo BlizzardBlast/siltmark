@@ -396,3 +396,68 @@ pub enum ProgressEvent {
         message: String,
     },
 }
+
+/// Summary of a read-only directory WOF inspection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DirInspectReport {
+    pub root: Option<VerbatimPath>,
+    pub total_files: u64,
+    pub wof_compressed_files: u64,
+    pub logical_bytes: u64,
+    pub allocated_bytes: u64,
+    pub by_algorithm: BTreeMap<CompressionAlgorithm, u64>,
+    pub skipped: BTreeMap<SkipReason, u64>,
+    pub cancelled: bool,
+}
+
+impl DirInspectReport {
+    pub fn has_partial_failure(&self) -> bool {
+        self.skipped
+            .iter()
+            .any(|(reason, count)| *count > 0 && reason.is_partial_failure())
+    }
+}
+
+/// Result summary for compacting or decompressing a single artifact directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactionOutcome {
+    pub path: Option<VerbatimPath>,
+    pub files_processed: u64,
+    pub files_modified: u64,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub skipped: BTreeMap<SkipReason, u64>,
+    pub cancelled: bool,
+}
+
+impl CompactionOutcome {
+    pub fn bytes_saved(&self) -> u64 {
+        self.bytes_before.saturating_sub(self.bytes_after)
+    }
+
+    pub fn has_partial_failure(&self) -> bool {
+        self.skipped
+            .iter()
+            .any(|(reason, count)| *count > 0 && reason.is_partial_failure())
+    }
+}
+
+/// Result summary for purging a single artifact directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PurgeOutcome {
+    pub path: Option<VerbatimPath>,
+    pub mode: Option<crate::planner::PurgeMode>,
+    pub deleted: bool,
+    pub files_deleted: u64,
+    pub dirs_deleted: u64,
+    pub skipped: BTreeMap<SkipReason, u64>,
+    pub cancelled: bool,
+}
+
+impl PurgeOutcome {
+    pub fn has_partial_failure(&self) -> bool {
+        self.skipped
+            .iter()
+            .any(|(reason, count)| *count > 0 && reason.is_partial_failure())
+    }
+}

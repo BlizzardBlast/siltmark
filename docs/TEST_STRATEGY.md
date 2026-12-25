@@ -6,12 +6,12 @@
 | :--- | :--- | :--- | :--- |
 | **L1 — Unit** | `siltmark-core` pure domain logic: `VerbatimPath`, `SystemDenyList`, `HardlinkLedger`, `rollup_outer_wins`, all 8 ecosystem detectors + false-positive guards + tie-breakers, `DormancyScorer` (including future-timestamp clamping), `SkipReason::is_partial_failure`, `ActionPlanner` | None | Phase 1 (`cargo test --workspace`) |
 | **L2 — Synthetic Image** | Flat NTFS volume image parsing via `MftVolumeScanner::scan_flat_image` (`ntfs-reader::MftScan`): multi-ecosystem detection, false-positive guards, `INV-02`/`INV-04`/`INV-05`, WOF compressed stream sizing, cross-artifact hardlink dedup, and `scope_roots` | None | Phase 2 (implemented: `mft_image_tests.rs`) |
-| **L3 — Temp-Dir Integration** | Real Windows NTFS filesystem tests via self-contained RAII `TestTempDir` (no `tempfile` crate): all 8 ecosystems, `> 260`-char paths (`INV-09`), real NTFS junctions (`mklink /J`, `INV-04`), real NTFS hardlinks (`std::fs::hard_link`, `INV-08`), nested vs monorepo rollup, pre-cancelled `CancellationToken`, and compiled CLI binary JSON/exit-code tests | None | Phase 1 (`cargo test --workspace`) |
+| **L3 — Temp-Dir Integration** | Real Windows NTFS filesystem tests via self-contained RAII `TestTempDir` (no `tempfile` crate): all 8 ecosystems, `> 260`-char paths (`INV-09`), real NTFS junctions (`mklink /J`, `INV-04`), real NTFS hardlinks (`std::fs::hard_link`, `INV-08`), nested vs monorepo rollup, pre-cancelled `CancellationToken`, WOF compact/recompress/decompress round-trip, `READONLY` RAII restoration with preserved mtime, ADS/hardlink/lock/NotBeneficial/TooSmall guards, Recycle Bin long-path refusal, bottom-up permanent purge, and compiled CLI binary JSON/exit-code tests (`cli_scan.rs`, `cli_phase3.rs`) | None | Phases 1 & 3 (implemented) |
 | **L4 — Elevated Parity & WOF** | Live NTFS `$MFT` vs `WalkDirScanner` parity, USN reason-flag filtering after WOF compaction, WOF round-trip (`compact` → verify byte reduction & file hash → `decompress` → verify expansion), `READONLY` RAII restoration, locked-file Exit Code `3` | Administrator | Phases 2–3 |
 
 ---
 
-## 2. Phase 1 Verification Gate (No Admin Required)
+## 2. Standard Verification Gate (No Admin Required)
 
 All commands must pass cleanly:
 

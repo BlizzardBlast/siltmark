@@ -2,6 +2,8 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+use crate::types::SkipReason;
+
 #[derive(Debug, Error)]
 pub enum CoreError {
     #[error(transparent)]
@@ -80,6 +82,8 @@ pub enum CompactionError {
         "insufficient free disk space for decompression: need {required} bytes, available {available} bytes"
     )]
     InsufficientDiskSpace { required: u64, available: u64 },
+    #[error("skipped: {}", .0.as_str())]
+    Skipped(SkipReason),
     #[error("compaction operation failed: {0}")]
     Io(#[from] std::io::Error),
     #[error("unsupported compaction operation: {0}")]
@@ -90,6 +94,8 @@ pub enum CompactionError {
 pub enum PurgeError {
     #[error("recycle bin unavailable: {0}")]
     TrashUnavailable(String),
+    #[error("skipped: {}", .0.as_str())]
+    Skipped(SkipReason),
     #[error("purge operation failed: {0}")]
     Io(#[from] std::io::Error),
     #[error("unsupported purge operation: {0}")]

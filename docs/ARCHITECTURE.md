@@ -22,7 +22,7 @@ flowchart TD
     CLI["siltmark-cli (#![forbid(unsafe_code)])<br/>Composition root, clap, JSON/table, TUI"]
     CORE["siltmark-core (#![forbid(unsafe_code)])<br/>Domain types, traits, detectors, deny list, planner"]
     NTFS["siltmark-ntfs (#![deny(unsafe_code)])<br/>WalkDirScanner, FsActivityReader, MftVolumeScanner, UsnActivityReader"]
-    WOF["siltmark-wof (#![deny(unsafe_code)])<br/>WofCompactionBackend, Win32PurgeBackend (Phase 3)"]
+    WOF["siltmark-wof (#![deny(unsafe_code)])<br/>WofCompactionBackend, Win32PurgeBackend"]
 
     CLI --> CORE
     CLI --> NTFS
@@ -107,6 +107,6 @@ For each matched artifact's `project_root`:
 ## 6. Roadmap
 - **Phase 1 (`v0.1`):** Workspace scaffold, tightened Phase 0 docs, `siltmark-core`, `siltmark-ntfs` (`WalkDirScanner` + `FsActivityReader` + Ctrl-C), `siltmark-wof` stub, `siltmark-cli scan` (table + JSON v1).
 - **Phase 2 (`v0.2`):** `MftVolumeScanner` (`ntfs-reader::MftScan` + 64-bit reference-keyed `DirNode` + `DirParentIndex`), `UsnActivityReader`, flat-NTFS image tests (L2), elevated parity tests (L4).
-- **Phase 3 (`v0.3`):** `siltmark-wof` handle-pinned `FSCTL_*_EXTERNAL_BACKING`, RAII read-only guard, `IFileOperation` Recycle Bin + bottom-up permanent deleter, CLI `compact`, `decompress`, `purge`, `inspect`.
+- **Phase 3 (`v0.3`, Implemented):** `siltmark-wof` handle-pinned `FSCTL_*_EXTERNAL_BACKING`, RAII read-only guard (`-1` timestamps), `IFileOperation` Recycle Bin (`>= MAX_PATH` refusal, no silent permanent fallback) + bottom-up handle-pinned permanent deleter, CLI `compact`, `decompress`, `purge`, `inspect`, and L3 WOF/purge/CLI tests.
 - **Phase 4 (`v0.4`):** `ratatui` + `crossterm` TUI (`siltmark ui`), user config loader (`%APPDATA%\siltmark\config.toml`), `docs/CLI_REFERENCE.md`.
 - **Phase 5 (`v1.0`):** Soak/chaos testing, `docs/BENCHMARKS.md`, release packaging, `README.md` polish.

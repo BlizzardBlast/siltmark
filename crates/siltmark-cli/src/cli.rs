@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use clap::{Parser, Subcommand};
-use siltmark_core::Ecosystem;
+use siltmark_core::{CompressionAlgorithm, Ecosystem};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -19,6 +19,14 @@ pub struct Cli {
 pub enum Command {
     /// Discover developer build artifacts (read-only)
     Scan(ScanArgs),
+    /// Inspect WOF compression status of a directory (read-only)
+    Inspect(InspectArgs),
+    /// Transparently compact build artifacts via WOF (dry-run by default)
+    Compact(CompactArgs),
+    /// Decompress WOF-compacted build artifacts (dry-run by default)
+    Decompress(DecompressArgs),
+    /// Purge build artifacts to Recycle Bin or permanently (dry-run by default)
+    Purge(PurgeArgs),
 }
 
 #[derive(Debug, clap::Args)]
@@ -45,6 +53,173 @@ pub struct ScanArgs {
     /// Comma-separated ecosystem filter (rust,node,python,dotnet,java,cpp,flutter,zig)
     #[arg(long, value_parser = parse_ecosystem_csv)]
     pub ecosystem: Option<Vec<Ecosystem>>,
+}
+
+#[derive(Debug, clap::Args)]
+pub struct InspectArgs {
+    /// Directory to inspect (read-only)
+    pub dir: PathBuf,
+
+    /// Emit strictly valid `schema_version=1` JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, clap::Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct CompactArgs {
+    /// Directories to scan and compact (defaults to '.' in walk mode)
+    pub paths: Vec<PathBuf>,
+
+    /// Use elevated raw $MFT scanning (requires Administrator)
+    #[arg(long)]
+    pub mft: bool,
+
+    /// WOF compression algorithm (lzx, xpress16k, xpress8k, xpress4k)
+    #[arg(long, default_value_t = CompressionAlgorithm::Lzx)]
+    pub algo: CompressionAlgorithm,
+
+    /// Minimum allocated artifact size (e.g., 50MB, 1GiB, 4096B)
+    #[arg(long, value_parser = parse_human_size)]
+    pub min_size: Option<u64>,
+
+    /// Minimum project dormancy age (e.g., 7d, 2w, 48h)
+    #[arg(long, value_parser = parse_human_duration_days)]
+    pub min_age: Option<u64>,
+
+    /// Comma-separated ecosystem filter (rust,node,python,dotnet,java,cpp,flutter,zig)
+    #[arg(long, value_parser = parse_ecosystem_csv)]
+    pub ecosystem: Option<Vec<Ecosystem>>,
+
+    /// Apply compaction changes (default is dry-run)
+    #[arg(long, conflicts_with = "dry_run")]
+    pub apply: bool,
+
+    /// Explicitly preview planned actions without mutating disk
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Worker thread count for parallel compaction
+    #[arg(long, value_parser = parse_positive_threads)]
+    pub threads: Option<usize>,
+
+    /// Recompress files already WOF-compacted with a different algorithm
+    #[arg(long)]
+    pub recompress: bool,
+
+    /// Include hardlinked files (`nNumberOfLinks > 1`) during compaction
+    #[arg(long)]
+    pub include_hardlinks: bool,
+
+    /// Include artifacts with unknown dormancy when `--min-age` is set
+    #[arg(long)]
+    pub include_unknown_dormancy: bool,
+
+    /// Emit strictly valid `schema_version=1` JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, clap::Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct DecompressArgs {
+    /// Directories to scan and decompress (defaults to '.' in walk mode)
+    pub paths: Vec<PathBuf>,
+
+    /// Use elevated raw $MFT scanning (requires Administrator)
+    #[arg(long)]
+    pub mft: bool,
+
+    /// Minimum allocated artifact size (e.g., 50MB, 1GiB, 4096B)
+    #[arg(long, value_parser = parse_human_size)]
+    pub min_size: Option<u64>,
+
+    /// Minimum project dormancy age (e.g., 7d, 2w, 48h)
+    #[arg(long, value_parser = parse_human_duration_days)]
+    pub min_age: Option<u64>,
+
+    /// Comma-separated ecosystem filter (rust,node,python,dotnet,java,cpp,flutter,zig)
+    #[arg(long, value_parser = parse_ecosystem_csv)]
+    pub ecosystem: Option<Vec<Ecosystem>>,
+
+    /// Apply decompression changes (default is dry-run)
+    #[arg(long, conflicts_with = "dry_run")]
+    pub apply: bool,
+
+    /// Explicitly preview planned actions without mutating disk
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Worker thread count for parallel decompression
+    #[arg(long, value_parser = parse_positive_threads)]
+    pub threads: Option<usize>,
+
+    /// Include artifacts with unknown dormancy when `--min-age` is set
+    #[arg(long)]
+    pub include_unknown_dormancy: bool,
+
+    /// Emit strictly valid `schema_version=1` JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, clap::Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct PurgeArgs {
+    /// Directories to scan and purge (defaults to '.' in walk mode)
+    pub paths: Vec<PathBuf>,
+
+    /// Use elevated raw $MFT scanning (requires Administrator)
+    #[arg(long)]
+    pub mft: bool,
+
+    /// Move artifacts to the Windows Recycle Bin (default)
+    #[arg(long, conflicts_with = "permanent")]
+    pub trash: bool,
+
+    /// Permanently delete artifacts bottom-up without Recycle Bin
+    #[arg(long)]
+    pub permanent: bool,
+
+    /// Minimum allocated artifact size (e.g., 50MB, 1GiB, 4096B)
+    #[arg(long, value_parser = parse_human_size)]
+    pub min_size: Option<u64>,
+
+    /// Minimum project dormancy age (e.g., 7d, 2w, 48h)
+    #[arg(long, value_parser = parse_human_duration_days)]
+    pub min_age: Option<u64>,
+
+    /// Comma-separated ecosystem filter (rust,node,python,dotnet,java,cpp,flutter,zig)
+    #[arg(long, value_parser = parse_ecosystem_csv)]
+    pub ecosystem: Option<Vec<Ecosystem>>,
+
+    /// Apply purge deletions (default is dry-run)
+    #[arg(long, conflicts_with = "dry_run")]
+    pub apply: bool,
+
+    /// Explicitly preview planned actions without mutating disk
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Include artifacts with unknown dormancy when `--min-age` is set
+    #[arg(long)]
+    pub include_unknown_dormancy: bool,
+
+    /// Emit strictly valid `schema_version=1` JSON to stdout
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Parse a strictly positive thread count (`>= 1`).
+pub fn parse_positive_threads(raw: &str) -> Result<usize, String> {
+    let n: usize = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid thread count '{raw}'"))?;
+    if n == 0 {
+        return Err("thread count must be at least 1".to_owned());
+    }
+    Ok(n)
 }
 
 /// Parse human byte sizes (`B`, `KB`, `KiB`, `MB`, `MiB`, `GB`, `GiB`) with checked arithmetic.
@@ -158,5 +333,13 @@ mod tests {
         );
         assert!(parse_ecosystem_csv("rust,unknown").is_err());
         assert!(parse_ecosystem_csv(" , ").is_err());
+    }
+
+    #[test]
+    fn parses_positive_threads() {
+        assert_eq!(parse_positive_threads("1"), Ok(1));
+        assert_eq!(parse_positive_threads("8"), Ok(8));
+        assert!(parse_positive_threads("0").is_err());
+        assert!(parse_positive_threads("abc").is_err());
     }
 }

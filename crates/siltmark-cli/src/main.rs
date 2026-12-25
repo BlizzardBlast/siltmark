@@ -4,21 +4,25 @@ mod cli;
 mod exit;
 mod output;
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
 use siltmark_core::{
-    CancellationToken, DetectorRegistry, NoopProgressSink, PathCanonicalizer, ScanError,
-    ScanRequest, SystemDenyList, VolumeScanner,
+    ActionKind, ActionPlanner, CancellationToken, CompactionError, CompactionOutcome,
+    DetectorRegistry, Ecosystem, NoopProgressSink, PathCanonicalizer, PlanPolicy, PurgeError,
+    PurgeMode, PurgeOutcome, ScanError, ScanRequest, ScanSnapshot, SkipReason, SystemDenyList,
+    VolumeScanner,
 };
 use siltmark_ntfs::{
     FsActivityReader, MftVolumeScanner, WalkDirScanner, Win32PathCanonicalizer,
     install_ctrlc_handler, win32,
 };
+use siltmark_wof::{Win32PurgeBackend, WofCompactionBackend};
 
-use crate::cli::{Cli, Command, ScanArgs};
+use crate::cli::{Cli, Command, CompactArgs, DecompressArgs, InspectArgs, PurgeArgs, ScanArgs};
 use crate::exit::{ExitContext, determine_exit_code};
 
 fn main() -> ExitCode {
@@ -43,83 +47,115 @@ fn main() -> ExitCode {
 
     match cli.command {
         Command::Scan(args) => run_scan(&args),
+        Command::Inspect(args) => run_inspect(&args),
+        Command::Compact(args) => run_compact(&args),
+        Command::Decompress(args) => run_decompress(&args),
+        Command::Purge(args) => run_purge(&args),
     }
 }
 
-fn run_scan(args: &ScanArgs) -> ExitCode {
-    if args.mft && !win32::is_process_elevated() {
+fn execute_scan(
+    paths: &[PathBuf],
+    use_mft: bool,
+    ecosystems: Option<&[Ecosystem]>,
+    min_size: Option<u64>,
+    min_age: Option<u64>,
+    deny_list: &SystemDenyList,
+    cancel: &CancellationToken,
+) -> Result<ScanSnapshot, ExitCode> {
+    if use_mft && !win32::is_process_elevated() {
         let _ = writeln!(
             io::stderr(),
             "error: --mft requires Administrator privileges"
         );
-        return determine_exit_code(ExitContext {
+        return Err(determine_exit_code(ExitContext {
             elevation_required: true,
             ..ExitContext::default()
-        });
+        }));
     }
 
-    let cancel = CancellationToken::new();
-    if let Err(err) = install_ctrlc_handler(cancel.clone()) {
-        let _ = writeln!(io::stderr(), "warning: {err}");
-    }
-
-    let roots = if args.mft {
+    let roots = if use_mft {
         // In MFT mode, omitted paths auto-discover fixed local NTFS volumes.
-        args.paths.clone()
-    } else if args.paths.is_empty() {
+        paths.to_vec()
+    } else if paths.is_empty() {
         vec![PathBuf::from(".")]
     } else {
-        args.paths.clone()
+        paths.to_vec()
     };
 
     let request = ScanRequest {
         roots,
-        ecosystems: args.ecosystem.clone(),
-        min_size_bytes: args.min_size.unwrap_or(0),
-        min_age_days: args.min_age,
-        use_mft: args.mft,
+        ecosystems: ecosystems.map(<[Ecosystem]>::to_vec),
+        min_size_bytes: min_size.unwrap_or(0),
+        min_age_days: min_age,
+        use_mft,
     };
 
-    let deny_list = build_deny_list();
-    let scan_result = if args.mft {
+    let scan_result = if use_mft {
         MftVolumeScanner.scan(
             &request,
             &DetectorRegistry::built_in(),
-            &deny_list,
+            deny_list,
             &FsActivityReader,
-            &cancel,
+            cancel,
             &NoopProgressSink,
         )
     } else {
         WalkDirScanner.scan(
             &request,
             &DetectorRegistry::built_in(),
-            &deny_list,
+            deny_list,
             &FsActivityReader,
-            &cancel,
+            cancel,
             &NoopProgressSink,
         )
     };
-    let snapshot = match scan_result {
-        Ok(s) => s,
+
+    match scan_result {
+        Ok(s) => Ok(s),
         Err(ScanError::ElevationRequired) => {
             let _ = writeln!(
                 io::stderr(),
                 "error: --mft requires Administrator privileges"
             );
-            return determine_exit_code(ExitContext {
+            Err(determine_exit_code(ExitContext {
                 elevation_required: true,
                 ..ExitContext::default()
-            });
+            }))
         }
         Err(err) => {
             let _ = writeln!(io::stderr(), "error: {err}");
-            return determine_exit_code(ExitContext {
+            Err(determine_exit_code(ExitContext {
                 cancelled: cancel.is_cancelled(),
                 fatal: true,
                 ..ExitContext::default()
-            });
+            }))
         }
+    }
+}
+
+fn setup_cancel() -> CancellationToken {
+    let cancel = CancellationToken::new();
+    if let Err(err) = install_ctrlc_handler(cancel.clone()) {
+        let _ = writeln!(io::stderr(), "warning: {err}");
+    }
+    cancel
+}
+
+fn run_scan(args: &ScanArgs) -> ExitCode {
+    let cancel = setup_cancel();
+    let deny_list = build_deny_list();
+    let snapshot = match execute_scan(
+        &args.paths,
+        args.mft,
+        args.ecosystem.as_deref(),
+        args.min_size,
+        args.min_age,
+        &deny_list,
+        &cancel,
+    ) {
+        Ok(s) => s,
+        Err(code) => return code,
     };
 
     for warn in &snapshot.warnings {
@@ -147,6 +183,438 @@ fn run_scan(args: &ScanArgs) -> ExitCode {
         partial_failure: snapshot.has_partial_failure(),
         ..ExitContext::default()
     })
+}
+
+fn run_inspect(args: &InspectArgs) -> ExitCode {
+    let cancel = setup_cancel();
+    let deny_list = build_deny_list();
+    let canonicalizer = Win32PathCanonicalizer;
+    let info = match canonicalizer.canonicalize_dir(&args.dir) {
+        Ok(i) => i,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "error: {err}");
+            return determine_exit_code(ExitContext {
+                fatal: true,
+                ..ExitContext::default()
+            });
+        }
+    };
+    if deny_list.is_denied(&info.path) {
+        let _ = writeln!(
+            io::stderr(),
+            "error: path is forbidden by safety deny list (INV-02): {}",
+            info.path
+        );
+        return determine_exit_code(ExitContext {
+            fatal: true,
+            ..ExitContext::default()
+        });
+    }
+
+    let inspector = WofCompactionBackend::new(deny_list);
+    let report = match inspector.inspect_dir(&info.path, &cancel) {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "error: {err}");
+            return determine_exit_code(ExitContext {
+                cancelled: cancel.is_cancelled(),
+                fatal: true,
+                ..ExitContext::default()
+            });
+        }
+    };
+
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    let write_res = if args.json {
+        output::render_inspect_json(&report, &mut handle)
+    } else {
+        output::render_inspect_table(&report, &mut handle)
+    };
+    if let Err(err) = write_res {
+        let _ = writeln!(io::stderr(), "error: failed to write output: {err}");
+        return determine_exit_code(ExitContext {
+            cancelled: report.cancelled,
+            fatal: true,
+            ..ExitContext::default()
+        });
+    }
+
+    determine_exit_code(ExitContext {
+        cancelled: report.cancelled,
+        partial_failure: report.has_partial_failure(),
+        ..ExitContext::default()
+    })
+}
+
+fn run_compact(args: &CompactArgs) -> ExitCode {
+    let cancel = setup_cancel();
+    let deny_list = build_deny_list();
+    let snapshot = match execute_scan(
+        &args.paths,
+        args.mft,
+        args.ecosystem.as_deref(),
+        args.min_size,
+        None,
+        &deny_list,
+        &cancel,
+    ) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+
+    let action = ActionKind::Compact {
+        algo: args.algo,
+        recompress: args.recompress,
+        include_hardlinks: args.include_hardlinks,
+    };
+    let policy = PlanPolicy {
+        action,
+        min_age_days: args.min_age,
+        include_unknown_dormancy: args.include_unknown_dormancy,
+    };
+    let plan = ActionPlanner::plan(&snapshot, &policy);
+    for warn in &snapshot.warnings {
+        let _ = writeln!(io::stderr(), "warning: {warn}");
+    }
+
+    if !args.apply {
+        return render_dry_run(
+            action,
+            &plan,
+            &snapshot.warnings,
+            snapshot.cancelled,
+            snapshot.has_partial_failure(),
+            args.json,
+        );
+    }
+
+    let backend = WofCompactionBackend::new(deny_list);
+    let mut outcomes = Vec::with_capacity(plan.actions.len());
+    let mut skipped = snapshot.skipped;
+    for item in &plan.skipped {
+        *skipped.entry(item.reason).or_insert(0) += 1;
+    }
+    let mut cancelled = snapshot.cancelled;
+    let mut fatal = false;
+
+    for planned in &plan.actions {
+        if cancel.is_cancelled() {
+            cancelled = true;
+            break;
+        }
+        match backend.compact_dir(
+            &planned.path,
+            args.algo,
+            args.recompress,
+            args.include_hardlinks,
+            args.threads,
+            &cancel,
+        ) {
+            Ok(outcome) => {
+                if outcome.cancelled {
+                    cancelled = true;
+                }
+                merge_skipped(&mut skipped, &outcome.skipped);
+                outcomes.push(outcome);
+            }
+            Err(CompactionError::Skipped(reason)) => {
+                *skipped.entry(reason).or_insert(0) += 1;
+            }
+            Err(CompactionError::Io(ref e)) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "error: {}: {err}", planned.path);
+                fatal = true;
+            }
+        }
+    }
+
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    let write_res = if args.json {
+        output::render_compaction_json(
+            "compact",
+            &outcomes,
+            &skipped,
+            &snapshot.warnings,
+            cancelled,
+            &mut handle,
+        )
+    } else {
+        output::render_compaction_table("compact", &outcomes, &skipped, cancelled, &mut handle)
+    };
+    if let Err(err) = write_res {
+        let _ = writeln!(io::stderr(), "error: failed to write output: {err}");
+        fatal = true;
+    }
+
+    determine_exit_code(ExitContext {
+        cancelled,
+        fatal,
+        partial_failure: has_partial_failure(&skipped),
+        ..ExitContext::default()
+    })
+}
+
+fn run_decompress(args: &DecompressArgs) -> ExitCode {
+    let cancel = setup_cancel();
+    let deny_list = build_deny_list();
+    let snapshot = match execute_scan(
+        &args.paths,
+        args.mft,
+        args.ecosystem.as_deref(),
+        args.min_size,
+        None,
+        &deny_list,
+        &cancel,
+    ) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+
+    let action = ActionKind::Decompress;
+    let policy = PlanPolicy {
+        action,
+        min_age_days: args.min_age,
+        include_unknown_dormancy: args.include_unknown_dormancy,
+    };
+    let plan = ActionPlanner::plan(&snapshot, &policy);
+    for warn in &snapshot.warnings {
+        let _ = writeln!(io::stderr(), "warning: {warn}");
+    }
+
+    if !args.apply {
+        return render_dry_run(
+            action,
+            &plan,
+            &snapshot.warnings,
+            snapshot.cancelled,
+            snapshot.has_partial_failure(),
+            args.json,
+        );
+    }
+
+    let backend = WofCompactionBackend::new(deny_list);
+    let planned_dirs: Vec<_> = plan.actions.iter().map(|a| a.path.clone()).collect();
+    if let Err(err) = backend.check_decompress_headroom(&planned_dirs, &cancel) {
+        let _ = writeln!(io::stderr(), "error: {err}");
+        return determine_exit_code(ExitContext {
+            cancelled: cancel.is_cancelled(),
+            fatal: true,
+            ..ExitContext::default()
+        });
+    }
+
+    let mut outcomes: Vec<CompactionOutcome> = Vec::with_capacity(plan.actions.len());
+    let mut skipped = snapshot.skipped;
+    for item in &plan.skipped {
+        *skipped.entry(item.reason).or_insert(0) += 1;
+    }
+    let mut cancelled = snapshot.cancelled;
+    let mut fatal = false;
+
+    for planned in &plan.actions {
+        if cancel.is_cancelled() {
+            cancelled = true;
+            break;
+        }
+        match backend.decompress_dir_after_headroom_check(&planned.path, args.threads, &cancel) {
+            Ok(outcome) => {
+                if outcome.cancelled {
+                    cancelled = true;
+                }
+                merge_skipped(&mut skipped, &outcome.skipped);
+                outcomes.push(outcome);
+            }
+            Err(CompactionError::Skipped(reason)) => {
+                *skipped.entry(reason).or_insert(0) += 1;
+            }
+            Err(CompactionError::Io(ref e)) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "error: {}: {err}", planned.path);
+                fatal = true;
+            }
+        }
+    }
+
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    let write_res = if args.json {
+        output::render_compaction_json(
+            "decompress",
+            &outcomes,
+            &skipped,
+            &snapshot.warnings,
+            cancelled,
+            &mut handle,
+        )
+    } else {
+        output::render_compaction_table("decompress", &outcomes, &skipped, cancelled, &mut handle)
+    };
+    if let Err(err) = write_res {
+        let _ = writeln!(io::stderr(), "error: failed to write output: {err}");
+        fatal = true;
+    }
+
+    determine_exit_code(ExitContext {
+        cancelled,
+        fatal,
+        partial_failure: has_partial_failure(&skipped),
+        ..ExitContext::default()
+    })
+}
+
+fn run_purge(args: &PurgeArgs) -> ExitCode {
+    let cancel = setup_cancel();
+    let deny_list = build_deny_list();
+    let snapshot = match execute_scan(
+        &args.paths,
+        args.mft,
+        args.ecosystem.as_deref(),
+        args.min_size,
+        None,
+        &deny_list,
+        &cancel,
+    ) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+
+    let mode = if args.permanent {
+        PurgeMode::Permanent
+    } else {
+        PurgeMode::Trash
+    };
+    let action = ActionKind::Purge { mode };
+    let policy = PlanPolicy {
+        action,
+        min_age_days: args.min_age,
+        include_unknown_dormancy: args.include_unknown_dormancy,
+    };
+    let plan = ActionPlanner::plan(&snapshot, &policy);
+    for warn in &snapshot.warnings {
+        let _ = writeln!(io::stderr(), "warning: {warn}");
+    }
+
+    if !args.apply {
+        return render_dry_run(
+            action,
+            &plan,
+            &snapshot.warnings,
+            snapshot.cancelled,
+            snapshot.has_partial_failure(),
+            args.json,
+        );
+    }
+
+    let backend = Win32PurgeBackend::new(deny_list);
+    let mut outcomes: Vec<PurgeOutcome> = Vec::with_capacity(plan.actions.len());
+    let mut skipped = snapshot.skipped;
+    for item in &plan.skipped {
+        *skipped.entry(item.reason).or_insert(0) += 1;
+    }
+    let mut cancelled = snapshot.cancelled;
+    let mut fatal = false;
+
+    for planned in &plan.actions {
+        if cancel.is_cancelled() {
+            cancelled = true;
+            break;
+        }
+        match backend.purge_dir_detailed(&planned.path, mode, &cancel) {
+            Ok(outcome) => {
+                if outcome.cancelled {
+                    cancelled = true;
+                }
+                merge_skipped(&mut skipped, &outcome.skipped);
+                outcomes.push(outcome);
+            }
+            Err(PurgeError::TrashUnavailable(msg)) => {
+                let _ = writeln!(
+                    io::stderr(),
+                    "warning: trash unavailable for {}: {msg}",
+                    planned.path
+                );
+                *skipped.entry(SkipReason::TrashUnavailable).or_insert(0) += 1;
+            }
+            Err(PurgeError::Skipped(reason)) => {
+                *skipped.entry(reason).or_insert(0) += 1;
+            }
+            Err(PurgeError::Io(ref e)) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "error: {}: {err}", planned.path);
+                fatal = true;
+            }
+        }
+    }
+
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    let write_res = if args.json {
+        output::render_purge_json(
+            mode,
+            &outcomes,
+            &skipped,
+            &snapshot.warnings,
+            cancelled,
+            &mut handle,
+        )
+    } else {
+        output::render_purge_table(mode, &outcomes, &skipped, cancelled, &mut handle)
+    };
+    if let Err(err) = write_res {
+        let _ = writeln!(io::stderr(), "error: failed to write output: {err}");
+        fatal = true;
+    }
+
+    determine_exit_code(ExitContext {
+        cancelled,
+        fatal,
+        partial_failure: has_partial_failure(&skipped),
+        ..ExitContext::default()
+    })
+}
+
+fn render_dry_run(
+    action: ActionKind,
+    plan: &siltmark_core::ActionPlan,
+    warnings: &[String],
+    cancelled: bool,
+    partial_failure: bool,
+    json: bool,
+) -> ExitCode {
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    let write_res = if json {
+        output::render_plan_json(action, plan, warnings, cancelled, &mut handle)
+    } else {
+        output::render_plan_table(action, plan, cancelled, &mut handle)
+    };
+    if let Err(err) = write_res {
+        let _ = writeln!(io::stderr(), "error: failed to write output: {err}");
+        return determine_exit_code(ExitContext {
+            cancelled,
+            fatal: true,
+            ..ExitContext::default()
+        });
+    }
+    determine_exit_code(ExitContext {
+        cancelled,
+        partial_failure,
+        ..ExitContext::default()
+    })
+}
+
+fn merge_skipped(dst: &mut BTreeMap<SkipReason, u64>, src: &BTreeMap<SkipReason, u64>) {
+    for (reason, count) in src {
+        *dst.entry(*reason).or_insert(0) += *count;
+    }
+}
+
+fn has_partial_failure(skipped: &BTreeMap<SkipReason, u64>) -> bool {
+    skipped
+        .iter()
+        .any(|(reason, count)| *count > 0 && reason.is_partial_failure())
 }
 
 fn build_deny_list() -> SystemDenyList {
