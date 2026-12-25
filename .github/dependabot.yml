@@ -10,7 +10,7 @@ updates:
           - "minor"
           - "patch"
     ignore:
-      # Keep windows aligned with ntfs-reader 0.6.0 until Phase 2+ updates both together.
+      # Keep windows aligned with ntfs-reader 0.6.x until both are updated together.
       - dependency-name: "windows"
         versions: [">= 0.63.0"]
 

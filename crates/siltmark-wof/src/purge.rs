@@ -139,6 +139,9 @@ impl Win32PurgeBackend {
 
         match mode {
             PurgeMode::Trash => {
+                if self.deny_list.contains_denied_prefix(&final_path) {
+                    return Err(PurgeError::Skipped(SkipReason::DeniedSystemPath));
+                }
                 purge_via_recycle_bin(&final_path)?;
                 Ok(PurgeOutcome {
                     path: Some(final_path),

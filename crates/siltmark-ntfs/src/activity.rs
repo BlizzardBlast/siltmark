@@ -155,12 +155,13 @@ fn read_git_mtime(dir: &VerbatimPath, deny_list: &SystemDenyList) -> Option<Syst
                     .find_map(|line| line.trim().strip_prefix("gitdir:"))
             {
                 let trimmed = gitdir_raw.trim();
-                // Reject UNC/SMB and NT object paths to prevent credential leaks or bypasses on untrusted repos.
-                if !trimmed.is_empty()
-                    && !trimmed.starts_with(r"\\")
-                    && !trimmed.starts_with("//")
-                    && !trimmed.starts_with(r"\??\")
-                {
+                // Reject UNC/SMB (including mixed-slash `\/` and `/\`) and NT object paths to
+                // prevent credential leaks or hangs on untrusted repos.
+                let is_two_sep_prefix = matches!(
+                    (trimmed.as_bytes().first(), trimmed.as_bytes().get(1)),
+                    (Some(b'\\' | b'/'), Some(b'\\' | b'/'))
+                );
+                if !trimmed.is_empty() && !is_two_sep_prefix && !trimmed.starts_with(r"\??\") {
                     let target = Path::new(trimmed);
                     let resolved = if target.is_absolute() {
                         target.to_path_buf()

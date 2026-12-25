@@ -691,3 +691,27 @@ fn collapse_overlapping_roots_keeps_shallowest_and_distinct() {
     let paths: Vec<String> = collapsed.iter().map(|r| r.path.to_string()).collect();
     assert_eq!(paths, vec![r"C:\DEV\APP", r"C:\dev\app2"]);
 }
+
+#[test]
+fn deny_list_contains_denied_prefix_checks_strict_descendants() {
+    let deny = SystemDenyList::default_windows()
+        .with_absolute_prefixes([vp(r"\\?\D:\dev\app\target\keep")]);
+
+    assert!(deny.contains_denied_prefix(&vp(r"\\?\D:\dev\app\target")));
+    assert!(deny.contains_denied_prefix(&vp(r"\\?\D:\DEV\APP")));
+    assert!(!deny.contains_denied_prefix(&vp(r"\\?\D:\dev\app\target\keep")));
+    assert!(!deny.contains_denied_prefix(&vp(r"\\?\D:\dev\app\target2")));
+    assert!(!deny.contains_denied_prefix(&vp(r"\\?\C:\dev\app\target")));
+}
+
+#[test]
+fn eq_ascii_ci_str_matches_ascii_and_unicode() {
+    use siltmark_core::path::eq_ascii_ci_str;
+    let to_u16 = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+
+    assert!(eq_ascii_ci_str(&to_u16("AppData"), "appdata"));
+    assert!(!eq_ascii_ci_str(&to_u16("AppData"), "appdat"));
+    assert!(!eq_ascii_ci_str(&to_u16("AppData"), "appdatas"));
+    assert!(eq_ascii_ci_str(&to_u16("Café"), "café"));
+    assert!(!eq_ascii_ci_str(&to_u16("Café"), "cafe"));
+}

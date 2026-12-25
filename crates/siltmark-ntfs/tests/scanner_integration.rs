@@ -404,20 +404,75 @@ fn uncommitted_wip_overrides_stale_git_metadata() {
 
 #[test]
 fn ignores_unc_gitdir_in_untrusted_dot_git_file() {
-    let tmp = TestTempDir::new("unc_gitdir");
-    let app = tmp.path().join("repo");
-    write_file(&app.join("Cargo.toml"), b"[package]\nname=\"u\"\n");
-    write_file(&app.join("target/debug/u.exe"), &vec![6u8; 8192]);
-    write_file(
-        &app.join(".git"),
-        b"gitdir: \\\\127.0.0.1\\nonexistent\\share\n",
-    );
+    for (tag, payload) in [
+        (
+            "bs",
+            b"gitdir: \\\\127.0.0.1\\nonexistent\\share\n".as_slice(),
+        ),
+        (
+            "mix_bf",
+            b"gitdir: \\/127.0.0.1\\nonexistent\\share\n".as_slice(),
+        ),
+        (
+            "mix_fb",
+            b"gitdir: /\\127.0.0.1/nonexistent/share\n".as_slice(),
+        ),
+    ] {
+        let tmp = TestTempDir::new(&format!("unc_gitdir_{tag}"));
+        let app = tmp.path().join("repo");
+        write_file(&app.join("Cargo.toml"), b"[package]\nname=\"u\"\n");
+        write_file(&app.join("target/debug/u.exe"), &vec![6u8; 8192]);
+        write_file(&app.join(".git"), payload);
 
-    let snap = run_scan(tmp.path(), &CancellationToken::new());
+        let snap = run_scan(tmp.path(), &CancellationToken::new());
+        assert_eq!(snap.artifacts.len(), 1);
+        assert_eq!(
+            snap.artifacts[0].activity_source,
+            siltmark_core::ActivitySource::GitMetadata
+        );
+    }
+}
+
+#[test]
+fn measure_artifact_subtree_prunes_denied_subdirectory() {
+    let tmp = TestTempDir::new("prune_denied_sub");
+    let app = tmp.path().join("demo");
+    let keep_dir = app.join("target/keep_secret");
+    write_file(&app.join("Cargo.toml"), b"[package]\nname=\"demo\"\n");
+    write_file(&app.join("target/debug/demo.exe"), &vec![1u8; 4096]);
+    write_file(&keep_dir.join("a.bin"), &vec![2u8; 4096]);
+    write_file(&keep_dir.join("nested/b.bin"), &vec![3u8; 4096]);
+
+    let keep_canon = siltmark_ntfs::win32::canonicalize_dir_root(&keep_dir)
+        .unwrap()
+        .path;
+    let deny_list = SystemDenyList::default_windows().with_absolute_prefixes([keep_canon]);
+
+    let req = ScanRequest {
+        roots: vec![tmp.path().to_path_buf()],
+        ecosystems: None,
+        min_size_bytes: 0,
+        min_age_days: None,
+        use_mft: false,
+    };
+    let snap = WalkDirScanner
+        .scan(
+            &req,
+            &DetectorRegistry::built_in(),
+            &deny_list,
+            &FsActivityReader,
+            &CancellationToken::new(),
+            &NoopProgressSink,
+        )
+        .unwrap();
     assert_eq!(snap.artifacts.len(), 1);
+    assert_eq!(snap.artifacts[0].sizes.file_count, 1);
     assert_eq!(
-        snap.artifacts[0].activity_source,
-        siltmark_core::ActivitySource::GitMetadata
+        snap.artifacts[0]
+            .skipped
+            .get(&SkipReason::DeniedSystemPath)
+            .copied(),
+        Some(1)
     );
 }
 
