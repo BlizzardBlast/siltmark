@@ -614,7 +614,7 @@ fn write_skipped_line(
 }
 
 #[allow(clippy::cast_precision_loss)]
-fn format_bytes(bytes: u64) -> String {
+pub fn format_bytes(bytes: u64) -> String {
     const KIB: f64 = 1_024.0;
     const MIB: f64 = KIB * 1_024.0;
     const GIB: f64 = MIB * 1_024.0;

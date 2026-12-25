@@ -26,6 +26,12 @@ impl Drop for TempDir {
     }
 }
 
+fn bin() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_siltmark"));
+    cmd.env_remove("APPDATA");
+    cmd
+}
+
 #[test]
 fn cli_scan_json_emits_schema_v1_and_exit_zero() {
     let tmp = TempDir::new();
@@ -34,11 +40,7 @@ fn cli_scan_json_emits_schema_v1_and_exit_zero() {
     fs::write(app.join("Cargo.toml"), b"[package]\nname = \"demo\"\n").unwrap();
     fs::write(app.join("target/debug/demo.exe"), vec![1u8; 8192]).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_siltmark"))
-        .args(["scan", "--json"])
-        .arg(&tmp.0)
-        .output()
-        .unwrap();
+    let output = bin().args(["scan", "--json"]).arg(&tmp.0).output().unwrap();
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -55,16 +57,13 @@ fn cli_scan_json_emits_schema_v1_and_exit_zero() {
 
 #[test]
 fn cli_invalid_args_exit_two() {
-    let bad_size = Command::new(env!("CARGO_BIN_EXE_siltmark"))
+    let bad_size = bin()
         .args(["scan", "--min-size", "not_a_size"])
         .output()
         .unwrap();
     assert_eq!(bad_size.status.code(), Some(2));
 
-    let unknown_flag = Command::new(env!("CARGO_BIN_EXE_siltmark"))
-        .args(["scan", "--does-not-exist"])
-        .output()
-        .unwrap();
+    let unknown_flag = bin().args(["scan", "--does-not-exist"]).output().unwrap();
     assert_eq!(unknown_flag.status.code(), Some(2));
 }
 
@@ -76,7 +75,7 @@ fn cli_mft_flag_respects_elevation_gate() {
         // the host `$MFT`.
         let system_root = std::env::var_os("SystemRoot")
             .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-        let out = Command::new(env!("CARGO_BIN_EXE_siltmark"))
+        let out = bin()
             .args(["scan", "--mft"])
             .arg(&system_root)
             .output()
@@ -89,10 +88,7 @@ fn cli_mft_flag_respects_elevation_gate() {
             "expected denied-root error, got stderr: {stderr}"
         );
     } else {
-        let out = Command::new(env!("CARGO_BIN_EXE_siltmark"))
-            .args(["scan", "--mft"])
-            .output()
-            .unwrap();
+        let out = bin().args(["scan", "--mft"]).output().unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(4), "stderr: {stderr}");
         assert!(
