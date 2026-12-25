@@ -1,0 +1,113 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Build & Release (x86_64-pc-windows-msvc)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+
+      - name: Resolve and validate version tag
+        id: meta
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content -Raw Cargo.toml
+          if ($cargoToml -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw "Failed to read workspace version from Cargo.toml"
+          }
+          $version = $Matches[1]
+          $isTag = $env:GITHUB_REF.StartsWith("refs/tags/v")
+          if ($isTag) {
+            $tag = $env:GITHUB_REF_NAME
+            if ($tag -ne "v$version") {
+              throw "Tag '$tag' does not match Cargo.toml workspace version 'v$version'"
+            }
+          } else {
+            $tag = "v$version"
+          }
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid semantic version tag '$tag'"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "is_tag=$($isTag.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved release tag: $tag (version=$version, isTag=$isTag)"
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked -p siltmark-cli --target x86_64-pc-windows-msvc
+
+      - name: Smoke test release binary
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        shell: pwsh
+        run: |
+          $exe = "target/x86_64-pc-windows-msvc/release/siltmark.exe"
+          $ver = (& $exe --version).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "--version failed with $LASTEXITCODE" }
+          if ($ver -ne "siltmark $env:RELEASE_VERSION") {
+            throw "Expected 'siltmark $env:RELEASE_VERSION', got '$ver'"
+          }
+          Write-Host "Version output: $ver"
+          & $exe --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "--help failed with $LASTEXITCODE" }
+
+      - name: Package zip and SHA256 checksums
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        shell: pwsh
+        run: |
+          $tag = $env:RELEASE_TAG
+          $stage = "dist/stage"
+          $zipName = "siltmark-$tag-x86_64-pc-windows-msvc.zip"
+          $zipPath = "dist/$zipName"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/siltmark.exe" "$stage/"
+          Copy-Item "LICENSE" "$stage/"
+          Copy-Item "README.md" "$stage/"
+          Copy-Item "docs/CLI_REFERENCE.md" "$stage/"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding ascii
+          Remove-Item -Recurse -Force $stage
+          Write-Host "Packaged $zipPath ($hash)"
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.is_tag == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        shell: pwsh
+        run: |
+          gh release create "$env:RELEASE_TAG" "dist/siltmark-$env:RELEASE_TAG-x86_64-pc-windows-msvc.zip" "dist/SHA256SUMS.txt" `
+            --title "Siltmark $env:RELEASE_TAG" `
+            --verify-tag `
+            --generate-notes

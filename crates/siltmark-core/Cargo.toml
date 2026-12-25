@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Pure domain types, detectors, dormancy scorer, and action planner for Siltmark"
 
 [dependencies]
 thiserror.workspace = true

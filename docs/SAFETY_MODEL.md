@@ -69,7 +69,7 @@ Additional hard blocks:
 ### Untrusted Repository `.git` Worktree Hardening
 - Verify Win32 attributes (`!FILE_ATTRIBUTE_REPARSE_POINT`, no cloud placeholders) on `.git` and all `.git/*` files before reading.
 - Cap `.git` worktree file reads at `4 KiB`.
-- Reject `gitdir:` targets starting with `\\` or `//` (prevents SMB/UNC NTLM credential leaks).
+- Reject `gitdir:` targets with any two-separator prefix (`\\`, `//`, `\/`, `/\`) or `\??\` (prevents SMB/UNC NTLM credential leaks and hangs), and validate resolved paths refer to local drives (`X:\...` or `\\?\X:\...`) *before* calling `CreateFileW` in `canonicalize_dir_root` / `canonicalize_file_path`.
 - Canonicalize resolved `gitdir:` targets via `canonicalize_dir_root` (rejecting junctions/symlinks/UNC) and verify `!deny_list.is_system_denied(&info.path)`.
 
 ### `INV-12`: Read-Only Files, Self-Exclusion & Recompression

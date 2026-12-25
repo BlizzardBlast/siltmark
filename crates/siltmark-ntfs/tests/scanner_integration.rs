@@ -477,6 +477,68 @@ fn measure_artifact_subtree_prunes_denied_subdirectory() {
 }
 
 #[test]
+fn activity_reader_skips_denied_subdirectory_in_shallow_source_scan() {
+    use std::time::Duration;
+
+    let tmp = TestTempDir::new("activity_denied_sub");
+    let app = tmp.path().join("demo");
+    let cargo = app.join("Cargo.toml");
+    let main_rs = app.join("src/main.rs");
+    let bin = app.join("target/debug/demo.exe");
+    let denied_sub = app.join("denied_sub");
+    let fresh_in_denied = denied_sub.join("fresh.rs");
+
+    write_file(&cargo, b"[package]\nname=\"demo\"\n");
+    write_file(&main_rs, b"fn main() {}\n");
+    write_file(&bin, &vec![1u8; 4096]);
+    write_file(&fresh_in_denied, b"// brand new inside denied subdir\n");
+
+    let old_time = SystemTime::now() - Duration::from_secs(60 * 86_400);
+    for p in [&cargo, &main_rs, &bin] {
+        fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+    }
+
+    let denied_canon = siltmark_ntfs::win32::canonicalize_dir_root(&denied_sub)
+        .unwrap()
+        .path;
+    let deny_list = SystemDenyList::default_windows().with_absolute_prefixes([denied_canon]);
+
+    let req = ScanRequest {
+        roots: vec![tmp.path().to_path_buf()],
+        ecosystems: None,
+        min_size_bytes: 0,
+        min_age_days: None,
+        use_mft: false,
+    };
+    let snap = WalkDirScanner
+        .scan(
+            &req,
+            &DetectorRegistry::built_in(),
+            &deny_list,
+            &FsActivityReader,
+            &CancellationToken::new(),
+            &NoopProgressSink,
+        )
+        .unwrap();
+    assert_eq!(snap.artifacts.len(), 1);
+    assert_eq!(
+        snap.artifacts[0].dormancy_band,
+        siltmark_core::DormancyBand::Dormant,
+        "denied_sub must not refresh project dormancy"
+    );
+    assert!(
+        snap.artifacts[0].age_days.unwrap_or(0) >= 59,
+        "expected age >= 59 days, got {:?}",
+        snap.artifacts[0].age_days
+    );
+}
+
+#[test]
 fn accepts_direct_cli_root_over_260_chars() {
     let tmp = TestTempDir::new("direct_long");
     let seg = "a_very_long_directory_segment_name_1234567890";

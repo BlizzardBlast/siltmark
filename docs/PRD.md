@@ -1,6 +1,6 @@
 # Siltmark — Product Requirements Document (PRD)
 
-> **Status:** Phase 0 Finalized (Approved for Phase 1 Implementation)
+> **Status:** `v1.0` Implemented (Phases 1–5 Complete)
 > **Target Platform:** Windows 10/11 (`x86_64-pc-windows-msvc`) **only**. No macOS/Linux abstractions, CI targets, or cross-platform shims.
 
 ---
