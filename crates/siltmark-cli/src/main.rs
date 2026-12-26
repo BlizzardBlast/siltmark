@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use siltmark_core::{
     ActionKind, ActionPlanner, CancellationToken, CompactionError, CompactionOutcome,
     DetectorRegistry, Ecosystem, NoopProgressSink, PathCanonicalizer, PlanPolicy, ProgressSink,
@@ -24,7 +24,9 @@ use siltmark_ntfs::{
 };
 use siltmark_wof::{Win32PurgeBackend, WofCompactionBackend};
 
-use crate::cli::{Cli, Command, CompactArgs, DecompressArgs, InspectArgs, PurgeArgs, ScanArgs};
+use crate::cli::{
+    Cli, Command, CompactArgs, CompletionsArgs, DecompressArgs, InspectArgs, PurgeArgs, ScanArgs,
+};
 use crate::config::UserConfig;
 use crate::exit::{ExitContext, determine_exit_code};
 
@@ -48,6 +50,10 @@ fn main() -> ExitCode {
         }
     };
 
+    if let Command::Completions(args) = &cli.command {
+        return run_completions(args);
+    }
+
     let config = match config::load_config(cli.config.as_deref()) {
         Ok(c) => c,
         Err(err) => {
@@ -66,7 +72,24 @@ fn main() -> ExitCode {
         Command::Decompress(args) => run_decompress(&args, &config),
         Command::Purge(args) => run_purge(&args, &config),
         Command::Ui(args) => tui::run_ui(&args, &config),
+        Command::Completions(args) => run_completions(&args),
     }
+}
+
+fn run_completions(args: &CompletionsArgs) -> ExitCode {
+    let mut cmd = Cli::command();
+    let mut buf = Vec::new();
+    clap_complete::generate(args.shell, &mut cmd, "siltmark", &mut buf);
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    if let Err(err) = handle.write_all(&buf) {
+        let _ = writeln!(io::stderr(), "error: failed to write completions: {err}");
+        return determine_exit_code(ExitContext {
+            fatal: true,
+            ..ExitContext::default()
+        });
+    }
+    ExitCode::SUCCESS
 }
 
 pub(crate) fn run_scan_with_progress(

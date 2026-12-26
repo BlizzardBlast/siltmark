@@ -1,6 +1,6 @@
 # Siltmark — CLI & Configuration Reference
 
-> **Target Platform:** Windows 10/11 (`x86_64-pc-windows-msvc`) only.
+> **Target Platform:** Windows 10/11 (`x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`) only.
 
 ---
 
@@ -52,6 +52,17 @@ Removes build artifacts safely. **Dry-run by default (`INV-01`), defaults to `--
 - `--trash` — Move to Recycle Bin via `IFileOperation` (conflicts with `--permanent`, Exit Code `2`). Refuses paths `>= MAX_PATH` (260) with `SkipReason::TrashUnavailable` and **never** falls back to permanent deletion (`INV-09`).
 - `--permanent` — Iterative post-order bottom-up handle-pinned permanent delete, unlinking junctions without descending (`INV-04`, `INV-12`).
 - Also accepts `--mft`, `--min-size`, `--min-age`, `--ecosystem`, `--apply` (conflicts with `--dry-run`), `--dry-run`, `--include-unknown-dormancy`, `--json`.
+
+### `siltmark completions <SHELL>`
+Generates shell tab-completion scripts for `powershell`, `bash`, `zsh`, `fish`, or `elvish` to `stdout`. Runs purely from static CLI metadata and does not load user config files.
+
+```powershell
+# Enable completions in your PowerShell $PROFILE
+siltmark completions powershell | Out-String | Invoke-Expression
+
+# Or write a script file for bash
+siltmark completions bash > ~/.local/share/bash-completion/completions/siltmark
+```
 
 ### `siltmark ui [PATH ...] [OPTIONS]`
 Launches the interactive `ratatui` terminal UI. When `--mft` is set, elevation is checked first (Exit Code `4` without Administrator privileges) before the interactive TTY check (`stdin` and `stdout`; Exit Code `1` cleanly if piped). All mutations require explicit in-UI confirmation, and permanent deletion requires pressing `y` explicitly (`Enter` is rejected).

@@ -2,6 +2,20 @@
 
 All notable changes to Siltmark are documented in this file.
 
+## [1.1.0] - 2026-12-26
+
+Polish, ARM64 Windows support, and package-manager distribution.
+
+### Added
+- **Shell Tab Completions:** New `siltmark completions <shell>` subcommand (`powershell`, `bash`, `zsh`, `fish`, `elvish`) powered by `clap_complete`, dispatched before user config loading with file/directory `ValueHint` annotations.
+- **Windows PE Version Metadata:** `crates/siltmark-cli/build.rs` embeds `ProductName`, `FileDescription`, `FileVersion`, `ProductVersion`, `OriginalFilename`, `InternalName`, and `LegalCopyright` into `siltmark.exe` via `winresource` (`default-features = false`, `compile_for("siltmark")`).
+- **ARM64 Windows Releases:** `.github/workflows/release.yml` now builds and tests both `x86_64-pc-windows-msvc` (`windows-latest`) and `aarch64-pc-windows-msvc` (`windows-11-arm`), verifies PE metadata and completions, and emits a unified `SHA256SUMS.txt`.
+- **Package Manager & `crates.io` Readiness:** Added `[package.metadata.binstall]` and full `crates.io` workspace metadata, `packaging/scoop/siltmark.json` (with `64bit`/`arm64` `autoupdate`), WinGet `1.10.0` manifests under `packaging/winget/manifests/b/BlizzardBlast/Siltmark/1.0.0/`, optional `WINGET_TOKEN`-gated `winget-releaser` automation, and `packaging/README.md`.
+- **Documentation & Security:** Added `docs/assets/tui-preview.svg` embedded in `README.md`, `SECURITY.md` (with SHA256 verification and SmartScreen/SignPath guidance), and updated `CLI_REFERENCE.md`, `PRD.md`, and `ARCHITECTURE.md`.
+
+### Changed
+- Removed hardcoded `targets = ["x86_64-pc-windows-msvc"]` from `rust-toolchain.toml` so x64 and ARM64 Windows hosts build natively.
+
 ## [1.0.0] - 2026-12-25
 
 First stable Windows (`x86_64-pc-windows-msvc`) release completing Phases 1–5.

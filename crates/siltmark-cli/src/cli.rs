@@ -12,7 +12,7 @@ use siltmark_core::{CompressionAlgorithm, Ecosystem};
 )]
 pub struct Cli {
     /// Load user config from an explicit TOML path (defaults to %APPDATA%\siltmark\config.toml)
-    #[arg(long, global = true, value_name = "PATH")]
+    #[arg(long, global = true, value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
     pub config: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -33,11 +33,21 @@ pub enum Command {
     Purge(PurgeArgs),
     /// Launch the interactive terminal UI (read-only until explicit confirmation)
     Ui(UiArgs),
+    /// Generate shell tab-completion scripts (powershell, bash, zsh, fish, elvish)
+    Completions(CompletionsArgs),
+}
+
+#[derive(Debug, clap::Args)]
+pub struct CompletionsArgs {
+    /// Target shell to generate completions for
+    #[arg(value_enum)]
+    pub shell: clap_complete::Shell,
 }
 
 #[derive(Debug, clap::Args)]
 pub struct ScanArgs {
     /// Directories to scan (defaults to '.' in walk mode)
+    #[arg(value_hint = clap::ValueHint::DirPath)]
     pub paths: Vec<PathBuf>,
 
     /// Use elevated raw $MFT scanning (requires Administrator)
@@ -64,6 +74,7 @@ pub struct ScanArgs {
 #[derive(Debug, clap::Args)]
 pub struct InspectArgs {
     /// Directory to inspect (read-only)
+    #[arg(value_hint = clap::ValueHint::DirPath)]
     pub dir: PathBuf,
 
     /// Emit strictly valid `schema_version=1` JSON to stdout
@@ -75,6 +86,7 @@ pub struct InspectArgs {
 #[allow(clippy::struct_excessive_bools)]
 pub struct CompactArgs {
     /// Directories to scan and compact (defaults to '.' in walk mode)
+    #[arg(value_hint = clap::ValueHint::DirPath)]
     pub paths: Vec<PathBuf>,
 
     /// Use elevated raw $MFT scanning (requires Administrator)
@@ -130,6 +142,7 @@ pub struct CompactArgs {
 #[allow(clippy::struct_excessive_bools)]
 pub struct DecompressArgs {
     /// Directories to scan and decompress (defaults to '.' in walk mode)
+    #[arg(value_hint = clap::ValueHint::DirPath)]
     pub paths: Vec<PathBuf>,
 
     /// Use elevated raw $MFT scanning (requires Administrator)
@@ -173,6 +186,7 @@ pub struct DecompressArgs {
 #[allow(clippy::struct_excessive_bools)]
 pub struct PurgeArgs {
     /// Directories to scan and purge (defaults to '.' in walk mode)
+    #[arg(value_hint = clap::ValueHint::DirPath)]
     pub paths: Vec<PathBuf>,
 
     /// Use elevated raw $MFT scanning (requires Administrator)
@@ -219,6 +233,7 @@ pub struct PurgeArgs {
 #[derive(Debug, clap::Args)]
 pub struct UiArgs {
     /// Directories to scan (defaults to '.' in walk mode)
+    #[arg(value_hint = clap::ValueHint::DirPath)]
     pub paths: Vec<PathBuf>,
 
     /// Use elevated raw $MFT scanning (requires Administrator)

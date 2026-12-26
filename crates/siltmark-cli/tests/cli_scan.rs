@@ -97,3 +97,33 @@ fn cli_mft_flag_respects_elevation_gate() {
         );
     }
 }
+
+#[test]
+fn cli_completions_generates_powershell_and_bash_scripts() {
+    let ps = bin().args(["completions", "powershell"]).output().unwrap();
+    assert_eq!(
+        ps.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&ps.stderr)
+    );
+    let ps_stdout = String::from_utf8_lossy(&ps.stdout);
+    assert!(ps_stdout.contains("Register-ArgumentCompleter"));
+    assert!(ps_stdout.contains("siltmark"));
+
+    let bash = bin().args(["completions", "bash"]).output().unwrap();
+    assert_eq!(
+        bash.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&bash.stderr)
+    );
+    let bash_stdout = String::from_utf8_lossy(&bash.stdout);
+    assert!(bash_stdout.contains("_siltmark"));
+
+    let bad = bin()
+        .args(["completions", "invalid-shell"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+}

@@ -1,0 +1,117 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" width="960" height="470" role="img" aria-label="Siltmark interactive terminal UI preview">
+  <title>Siltmark Interactive TUI Preview</title>
+  <style>
+    .mono { font-family: "Cascadia Mono", "Consolas", "Courier New", monospace; font-size: 13px; }
+    .dim { fill: #7f849c; }
+    .fg { fill: #cdd6f4; }
+    .cyan { fill: #5fd7ff; font-weight: 700; }
+    .green { fill: #7ee787; }
+    .yellow { fill: #f2cc60; }
+    .lightred { fill: #ff9e64; }
+    .red { fill: #ff6b6b; }
+    .gray { fill: #9399b2; }
+    .border { stroke: #6c7086; stroke-width: 1; fill: none; }
+  </style>
+
+  <!-- Outer window frame -->
+  <rect x="0" y="0" width="960" height="470" rx="10" fill="#181825" />
+  <rect x="1" y="1" width="958" height="468" rx="9" fill="none" stroke="#313244" stroke-width="1" />
+
+  <!-- Title bar -->
+  <rect x="0" y="0" width="960" height="34" rx="10" fill="#1e1e2e" />
+  <rect x="0" y="20" width="960" height="14" fill="#1e1e2e" />
+  <circle cx="22" cy="17" r="6" fill="#f38ba8" />
+  <circle cx="42" cy="17" r="6" fill="#f9e2af" />
+  <circle cx="62" cy="17" r="6" fill="#a6e3a1" />
+  <text x="480" y="21" text-anchor="middle" class="mono gray">siltmark ui D:\dev — Windows Terminal</text>
+
+  <!-- Header Area (lines 1-2 + bottom border) -->
+  <rect x="18" y="48" width="90" height="20" fill="#5fd7ff" />
+  <text x="26" y="62" class="mono" fill="#11111b" font-weight="700">Siltmark</text>
+  <text x="122" y="62" class="mono fg">Mode: Walk | Algo: lzx | Filter: all | Sort: size</text>
+  <text x="24" y="84" class="mono fg">Artifacts: 7 | Alloc: 18.4 GiB | Unique: 17.9 GiB | Shared: 512.0 MiB | Selected: 2 (9.3 GiB)</text>
+  <line x1="18" y1="96" x2="942" y2="96" stroke="#6c7086" stroke-width="1" />
+
+  <!-- Artifacts Table Box -->
+  <rect x="18" y="110" width="924" height="292" class="border" />
+  <rect x="30" y="102" width="84" height="16" fill="#181825" />
+  <text x="36" y="114" class="mono fg">Artifacts</text>
+
+  <!-- Column Headers -->
+  <text x="42" y="138" class="mono cyan">SEL</text>
+  <text x="88" y="138" class="mono cyan">ECOSYSTEM</text>
+  <text x="206" y="138" class="mono cyan">ALLOC</text>
+  <text x="306" y="138" class="mono cyan">UNIQUE</text>
+  <text x="406" y="138" class="mono cyan">BAND</text>
+  <text x="488" y="138" class="mono cyan">AGE</text>
+  <text x="546" y="138" class="mono cyan">PATH</text>
+
+  <!-- Row 1 (highlighted cursor + selected) -->
+  <rect x="20" y="156" width="920" height="28" fill="#45475a" />
+  <text x="25" y="175" class="mono" fill="#cdd6f4" font-weight="700">&gt;</text>
+  <text x="42" y="175" class="mono" fill="#ffffff" font-weight="700">[x]</text>
+  <text x="88" y="175" class="mono" fill="#ffffff" font-weight="700">rust</text>
+  <text x="206" y="175" class="mono" fill="#ffffff" font-weight="700">6.1 GiB</text>
+  <text x="306" y="175" class="mono" fill="#ffffff" font-weight="700">6.1 GiB</text>
+  <text x="406" y="175" class="mono red" font-weight="700">stale</text>
+  <text x="488" y="175" class="mono" fill="#ffffff" font-weight="700">112d</text>
+  <text x="546" y="175" class="mono" fill="#ffffff" font-weight="700">D:\dev\legacy-indexer\target</text>
+
+  <!-- Row 2 (selected) -->
+  <text x="42" y="207" class="mono fg">[x]</text>
+  <text x="88" y="207" class="mono fg">js-ts</text>
+  <text x="206" y="207" class="mono fg">3.2 GiB</text>
+  <text x="306" y="207" class="mono fg">2.7 GiB</text>
+  <text x="406" y="207" class="mono lightred">dormant</text>
+  <text x="488" y="207" class="mono fg">47d</text>
+  <text x="546" y="207" class="mono fg">D:\dev\portal-web\node_modules</text>
+
+  <!-- Row 3 -->
+  <text x="42" y="239" class="mono fg">[ ]</text>
+  <text x="88" y="239" class="mono fg">cpp</text>
+  <text x="206" y="239" class="mono fg">2.8 GiB</text>
+  <text x="306" y="239" class="mono fg">2.8 GiB</text>
+  <text x="406" y="239" class="mono lightred">dormant</text>
+  <text x="488" y="239" class="mono fg">63d</text>
+  <text x="546" y="239" class="mono fg">D:\dev\audio-dsp\build</text>
+
+  <!-- Row 4 -->
+  <text x="42" y="271" class="mono fg">[ ]</text>
+  <text x="88" y="271" class="mono fg">dotnet</text>
+  <text x="206" y="271" class="mono fg">2.4 GiB</text>
+  <text x="306" y="271" class="mono fg">2.4 GiB</text>
+  <text x="406" y="271" class="mono red">stale</text>
+  <text x="488" y="271" class="mono fg">98d</text>
+  <text x="546" y="271" class="mono fg">D:\dev\billing-svc\bin</text>
+
+  <!-- Row 5 -->
+  <text x="42" y="303" class="mono fg">[ ]</text>
+  <text x="88" y="303" class="mono fg">python</text>
+  <text x="206" y="303" class="mono fg">1.7 GiB</text>
+  <text x="306" y="303" class="mono fg">1.7 GiB</text>
+  <text x="406" y="303" class="mono yellow">cooling</text>
+  <text x="488" y="303" class="mono fg">19d</text>
+  <text x="546" y="303" class="mono fg">D:\dev\ml-sandbox\.venv</text>
+
+  <!-- Row 6 -->
+  <text x="42" y="335" class="mono fg">[ ]</text>
+  <text x="88" y="335" class="mono fg">java</text>
+  <text x="206" y="335" class="mono fg">1.3 GiB</text>
+  <text x="306" y="335" class="mono fg">1.3 GiB</text>
+  <text x="406" y="335" class="mono green">active</text>
+  <text x="488" y="335" class="mono fg">2d</text>
+  <text x="546" y="335" class="mono fg">D:\dev\ledger-api\target</text>
+
+  <!-- Row 7 (self-excluded) -->
+  <text x="42" y="367" class="mono gray">[-]</text>
+  <text x="88" y="367" class="mono gray">rust</text>
+  <text x="206" y="367" class="mono gray">896.0 MiB</text>
+  <text x="306" y="367" class="mono gray">896.0 MiB</text>
+  <text x="406" y="367" class="mono green">active</text>
+  <text x="488" y="367" class="mono gray">0d</text>
+  <text x="546" y="367" class="mono gray">D:\dev\siltmark\target [self-excluded]</text>
+
+  <!-- Footer Area (hints + yellow status) -->
+  <text x="24" y="426" class="mono fg">j/k Move | Space Sel | s Sort | f Filter | c Algo | i Inspect | x Compact | u Decomp | d/D Purge | ? Help | q Quit</text>
+  <text x="24" y="448" class="mono yellow">Scan complete: 7 artifacts found (sample preview — press x to WOF-compact selected targets)</text>
+</svg>

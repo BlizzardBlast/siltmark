@@ -77,6 +77,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
+]
+
+[[package]]
 name = "clap_derive"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -778,9 +787,10 @@ dependencies = [
 
 [[package]]
 name = "siltmark-cli"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "clap",
+ "clap_complete",
  "crossterm",
  "ratatui",
  "serde",
@@ -789,18 +799,19 @@ dependencies = [
  "siltmark-ntfs",
  "siltmark-wof",
  "toml",
+ "winresource",
 ]
 
 [[package]]
 name = "siltmark-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "siltmark-ntfs"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "ntfs-reader",
  "rayon",
@@ -810,7 +821,7 @@ dependencies = [
 
 [[package]]
 name = "siltmark-wof"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "rayon",
  "siltmark-core",
@@ -1017,6 +1028,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
+name = "version_check"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
 name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1183,6 +1200,15 @@ name = "winnow"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
+
+[[package]]
+name = "winresource"
+version = "0.1.34"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2bc6d36480b829272a5bdabf08e6dca8004761c1da7e35efef800540c66221b"
+dependencies = [
+ "version_check",
+]
 
 [[package]]
 name = "zmij"

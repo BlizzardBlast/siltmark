@@ -7,7 +7,7 @@
 ```text
 siltmark/
 ├── Cargo.toml                  # Workspace root, strict lints, lean profiles
-├── rust-toolchain.toml         # Stable x86_64-pc-windows-msvc
+├── rust-toolchain.toml         # Stable Rust toolchain (x64 & ARM64 hosts)
 ├── clippy.toml                 # Test-only allowances for unwrap/expect/indexing
 ├── docs/                       # Phase 0 specifications & ADRs
 └── crates/
@@ -57,7 +57,8 @@ flowchart TD
 - **Lean `target/` Hygiene:**
   - `debug = "line-tables-only"`, dependency `debug = false` and `opt-level = 1`
   - `siltmark-core` depends only on `thiserror` (JSON DTOs live in `siltmark-cli`)
-  - `clap` uses `default-features = false` with only required features
+  - `clap` uses `default-features = false` with only required features; `clap_complete` generates static shell completion scripts without runtime config I/O
+  - `winresource` (`default-features = false`) embeds Windows PE `VERSIONINFO` metadata only into the `siltmark` binary via `crates/siltmark-cli/build.rs` (`compile_for("siltmark")`)
   - `ratatui` uses `default-features = false` (`crossterm_0_29`); benchmarks use a std-only example (`bench_siltmark.rs`) with no `criterion` dependency
 
 ---

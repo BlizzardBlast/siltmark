@@ -1,0 +1,29 @@
+{
+    "version": "1.0.0",
+    "description": "Windows-native developer build artifact scanner and WOF compactor",
+    "homepage": "https://github.com/BlizzardBlast/siltmark",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/BlizzardBlast/siltmark/releases/download/v1.0.0/siltmark-v1.0.0-x86_64-pc-windows-msvc.zip",
+            "hash": "cf0b2186e8fdebc405297b33bf9847cd66ccd724509428c514b00265f4caeb90"
+        }
+    },
+    "bin": "siltmark.exe",
+    "checkver": {
+        "github": "https://github.com/BlizzardBlast/siltmark"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/BlizzardBlast/siltmark/releases/download/v$version/siltmark-v$version-x86_64-pc-windows-msvc.zip"
+            },
+            "arm64": {
+                "url": "https://github.com/BlizzardBlast/siltmark/releases/download/v$version/siltmark-v$version-aarch64-pc-windows-msvc.zip"
+            }
+        },
+        "hash": {
+            "url": "https://github.com/BlizzardBlast/siltmark/releases/download/v$version/SHA256SUMS.txt"
+        }
+    }
+}
