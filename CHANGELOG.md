@@ -16,6 +16,9 @@ Polish, ARM64 Windows support, and package-manager distribution.
 ### Changed
 - Removed hardcoded `targets = ["x86_64-pc-windows-msvc"]` from `rust-toolchain.toml` so x64 and ARM64 Windows hosts build natively.
 
+### Fixed
+- **CLI `--ecosystem <CSV>` Crash:** Wrapped the parsed ecosystem filter in `EcosystemList` so `clap` 4 uses `ArgAction::Set` / `remove_one` instead of downcasting `Vec<Ecosystem>` as `Ecosystem`, fixing unconditional panics across `scan`, `compact`, `decompress`, `purge`, and `ui` (and repeatable `*--ecosystem=` completion output in `zsh`).
+
 ## [1.0.0] - 2026-12-25
 
 First stable Windows (`x86_64-pc-windows-msvc`) release completing Phases 1–5.

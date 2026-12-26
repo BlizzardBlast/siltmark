@@ -26,6 +26,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       is_tag: ${{ steps.meta.outputs.is_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -65,10 +66,12 @@ jobs:
           if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$') {
             throw "Invalid semantic version tag '$tag'"
           }
+          $isPrerelease = $tag.Contains('-')
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           "is_tag=$($isTag.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Host "Resolved release tag: $tag (version=$version, isTag=$isTag)"
+          "is_prerelease=$($isPrerelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved release tag: $tag (version=$version, isTag=$isTag, isPrerelease=$isPrerelease)"
 
       - name: Run workspace tests
         run: cargo test --workspace --locked --target ${{ matrix.target }}
@@ -169,15 +172,21 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
         shell: pwsh
         run: |
           $assets = @(Get-ChildItem -Path "dist" -Filter "siltmark-*.zip" | Sort-Object Name | ForEach-Object { $_.FullName })
           $assets += (Resolve-Path "dist/SHA256SUMS.txt").Path
-          gh release create "$env:RELEASE_TAG" @assets `
-            --repo "$env:GH_REPO" `
-            --title "Siltmark $env:RELEASE_TAG" `
-            --verify-tag `
-            --generate-notes
+          $ghArgs = @("release", "create", $env:RELEASE_TAG) + $assets + @(
+            "--repo", $env:GH_REPO,
+            "--title", "Siltmark $env:RELEASE_TAG",
+            "--verify-tag",
+            "--generate-notes"
+          )
+          if ($env:IS_PRERELEASE -eq 'true') {
+            $ghArgs += "--prerelease"
+          }
+          & gh @ghArgs
           if ($LASTEXITCODE -ne 0) {
             throw "gh release create failed with exit code $LASTEXITCODE"
           }
@@ -197,7 +206,7 @@ jobs:
           }
 
       - name: Publish to WinGet
-        if: needs.build.outputs.is_tag == 'true' && steps.winget_gate.outputs.enabled == 'true'
+        if: needs.build.outputs.is_tag == 'true' && needs.build.outputs.is_prerelease == 'false' && steps.winget_gate.outputs.enabled == 'true'
         uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
         with:
           identifier: BlizzardBlast.Siltmark

@@ -173,6 +173,10 @@ fn cli_completions_supports_all_shells_and_algo_values() {
                     stdout.contains(":ALGO:(lzx xpress16k xpress8k xpress4k)"),
                     "zsh missing --algo value list"
                 );
+                assert!(
+                    !stdout.contains("*--ecosystem="),
+                    "zsh --ecosystem completion should not be marked repeatable"
+                );
                 let comp_block = stdout
                     .split("(completions)")
                     .nth(1)
@@ -314,4 +318,73 @@ fn cli_completions_config_isolation_broken_pipe_and_case_insensitive_algo() {
         "stderr: {}",
         String::from_utf8_lossy(&dry.stderr)
     );
+}
+
+#[test]
+fn cli_ecosystem_filter_works_end_to_end_without_panicking() {
+    let tmp = TempDir::new();
+    let rust_app = tmp.0.join("rust_app");
+    fs::create_dir_all(rust_app.join("target/debug")).unwrap();
+    fs::write(rust_app.join("Cargo.toml"), b"[package]\nname = \"r\"\n").unwrap();
+    fs::write(rust_app.join("target/debug/a.bin"), vec![1u8; 4096]).unwrap();
+
+    let node_app = tmp.0.join("node_app");
+    fs::create_dir_all(node_app.join("node_modules")).unwrap();
+    fs::write(node_app.join("package.json"), b"{\"name\":\"n\"}\n").unwrap();
+    fs::write(node_app.join("node_modules/x.js"), b"module.exports=1;\n").unwrap();
+
+    let py_app = tmp.0.join("py_app");
+    fs::create_dir_all(py_app.join(".venv")).unwrap();
+    fs::write(py_app.join("pyproject.toml"), b"[project]\nname=\"p\"\n").unwrap();
+    fs::write(py_app.join(".venv/pyvenv.cfg"), b"home = C:\\Python\n").unwrap();
+
+    let scan = bin()
+        .args(["scan", "--ecosystem", "rust,node", "--json"])
+        .arg(&tmp.0)
+        .output()
+        .unwrap();
+    assert_eq!(
+        scan.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&scan.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&scan.stdout).unwrap();
+    let ecosystems: Vec<&str> = json["artifacts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["ecosystem"].as_str())
+        .collect();
+    assert_eq!(ecosystems.len(), 2, "json: {json}");
+    assert!(ecosystems.contains(&"rust"), "json: {json}");
+    assert!(ecosystems.contains(&"js-ts"), "json: {json}");
+
+    for sub in ["compact", "decompress", "purge"] {
+        let out = bin()
+            .args([sub, "--ecosystem", "rust", "--dry-run"])
+            .arg(&tmp.0)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "subcommand={sub} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let invalid = bin()
+        .args(["scan", "--ecosystem", "invalid_eco"])
+        .arg(&tmp.0)
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+
+    let repeated = bin()
+        .args(["scan", "--ecosystem", "rust", "--ecosystem", "node"])
+        .arg(&tmp.0)
+        .output()
+        .unwrap();
+    assert_eq!(repeated.status.code(), Some(2));
 }

@@ -57,6 +57,18 @@ impl From<AlgoArg> for CompressionAlgorithm {
     }
 }
 
+/// Parsed comma-separated list of target ecosystems (avoids `clap_derive` `Vec<T>` downcast mismatch).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EcosystemList(pub Vec<Ecosystem>);
+
+impl std::ops::Deref for EcosystemList {
+    type Target = [Ecosystem];
+
+    fn deref(&self) -> &[Ecosystem] {
+        &self.0
+    }
+}
+
 #[derive(Debug, clap::Args)]
 pub struct CompletionsArgs {
     /// Target shell to generate completions for
@@ -88,7 +100,7 @@ pub struct ScanArgs {
 
     /// Comma-separated ecosystem filter (rust,node,python,dotnet,java,cpp,flutter,zig)
     #[arg(long, value_parser = parse_ecosystem_csv, value_hint = clap::ValueHint::Other)]
-    pub ecosystem: Option<Vec<Ecosystem>>,
+    pub ecosystem: Option<EcosystemList>,
 }
 
 #[derive(Debug, clap::Args)]
@@ -127,7 +139,7 @@ pub struct CompactArgs {
 
     /// Comma-separated ecosystem filter (rust,node,python,dotnet,java,cpp,flutter,zig)
     #[arg(long, value_parser = parse_ecosystem_csv, value_hint = clap::ValueHint::Other)]
-    pub ecosystem: Option<Vec<Ecosystem>>,
+    pub ecosystem: Option<EcosystemList>,
 
     /// Apply compaction changes (default is dry-run)
     #[arg(long, conflicts_with = "dry_run")]
@@ -179,7 +191,7 @@ pub struct DecompressArgs {
 
     /// Comma-separated ecosystem filter (rust,node,python,dotnet,java,cpp,flutter,zig)
     #[arg(long, value_parser = parse_ecosystem_csv, value_hint = clap::ValueHint::Other)]
-    pub ecosystem: Option<Vec<Ecosystem>>,
+    pub ecosystem: Option<EcosystemList>,
 
     /// Apply decompression changes (default is dry-run)
     #[arg(long, conflicts_with = "dry_run")]
@@ -231,7 +243,7 @@ pub struct PurgeArgs {
 
     /// Comma-separated ecosystem filter (rust,node,python,dotnet,java,cpp,flutter,zig)
     #[arg(long, value_parser = parse_ecosystem_csv, value_hint = clap::ValueHint::Other)]
-    pub ecosystem: Option<Vec<Ecosystem>>,
+    pub ecosystem: Option<EcosystemList>,
 
     /// Apply purge deletions (default is dry-run)
     #[arg(long, conflicts_with = "dry_run")]
@@ -270,7 +282,7 @@ pub struct UiArgs {
 
     /// Comma-separated ecosystem filter (rust,node,python,dotnet,java,cpp,flutter,zig)
     #[arg(long, value_parser = parse_ecosystem_csv, value_hint = clap::ValueHint::Other)]
-    pub ecosystem: Option<Vec<Ecosystem>>,
+    pub ecosystem: Option<EcosystemList>,
 
     /// Default WOF compression algorithm for TUI compaction (lzx, xpress16k, xpress8k, xpress4k)
     #[arg(long, value_enum, ignore_case = true)]
@@ -350,7 +362,7 @@ pub fn parse_human_duration_days(raw: &str) -> Result<u64, String> {
     }
 }
 
-pub fn parse_ecosystem_csv(raw: &str) -> Result<Vec<Ecosystem>, String> {
+pub fn parse_ecosystem_csv(raw: &str) -> Result<EcosystemList, String> {
     let mut out = Vec::new();
     for part in raw.split(',') {
         let trimmed = part.trim();
@@ -362,7 +374,7 @@ pub fn parse_ecosystem_csv(raw: &str) -> Result<Vec<Ecosystem>, String> {
     if out.is_empty() {
         return Err("ecosystem filter cannot be empty".to_owned());
     }
-    Ok(out)
+    Ok(EcosystemList(out))
 }
 
 #[cfg(test)]
@@ -395,15 +407,39 @@ mod tests {
     fn parses_ecosystem_csv_aliases() {
         assert_eq!(
             parse_ecosystem_csv("rust,node,flutter,cpp"),
-            Ok(vec![
+            Ok(EcosystemList(vec![
                 Ecosystem::Rust,
                 Ecosystem::JsTs,
                 Ecosystem::DartFlutter,
                 Ecosystem::Cpp
-            ])
+            ]))
         );
         assert!(parse_ecosystem_csv("rust,unknown").is_err());
         assert!(parse_ecosystem_csv(" , ").is_err());
+    }
+
+    #[test]
+    fn cli_definition_passes_clap_debug_assert() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parses_ecosystem_flag_across_all_subcommands() {
+        let expected = Some(EcosystemList(vec![Ecosystem::Rust, Ecosystem::JsTs]));
+        for sub in ["scan", "compact", "decompress", "purge", "ui"] {
+            let cli = Cli::try_parse_from(["siltmark", sub, "--ecosystem", "rust,node"])
+                .unwrap_or_else(|e| panic!("failed to parse '{sub} --ecosystem rust,node': {e}"));
+            let parsed = match cli.command {
+                Command::Scan(a) => a.ecosystem,
+                Command::Compact(a) => a.ecosystem,
+                Command::Decompress(a) => a.ecosystem,
+                Command::Purge(a) => a.ecosystem,
+                Command::Ui(a) => a.ecosystem,
+                other => panic!("unexpected command parsed for '{sub}': {other:?}"),
+            };
+            assert_eq!(parsed, expected, "subcommand={sub}");
+        }
     }
 
     #[test]
