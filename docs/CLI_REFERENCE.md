@@ -54,7 +54,7 @@ Removes build artifacts safely. **Dry-run by default (`INV-01`), defaults to `--
 - Also accepts `--mft`, `--min-size`, `--min-age`, `--ecosystem`, `--apply` (conflicts with `--dry-run`), `--dry-run`, `--include-unknown-dormancy`, `--json`.
 
 ### `siltmark completions <SHELL>`
-Generates shell tab-completion scripts for `powershell`, `bash`, `zsh`, `fish`, or `elvish` to `stdout`. Runs purely from static CLI metadata and does not load user config files.
+Generates shell tab-completion scripts for `powershell`, `bash`, `zsh`, `fish`, or `elvish` to `stdout`. Runs purely from static CLI metadata and does not read `%APPDATA%\siltmark\config.toml`; passing an explicit `--config <PATH>` is rejected with Exit Code `2`.
 
 ```powershell
 # Enable completions in your PowerShell $PROFILE

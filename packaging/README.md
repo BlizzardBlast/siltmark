@@ -13,7 +13,7 @@ scoop install https://raw.githubusercontent.com/BlizzardBlast/siltmark/main/pack
 ### Optional: Dedicated Scoop Bucket (`BlizzardBlast/scoop-bucket`)
 1. Create a public GitHub repository named `BlizzardBlast/scoop-bucket` using the official [ScoopInstaller/BucketTemplate](https://github.com/ScoopInstaller/BucketTemplate).
 2. Copy `packaging/scoop/siltmark.json` to `bucket/siltmark.json`.
-3. Enable GitHub Actions in the bucket repo so Scoop's built-in `excavator` workflow automatically runs `checkver` and `autoupdate` against GitHub Releases and `SHA256SUMS.txt` (including `arm64` from `v1.1.0` onward).
+3. Enable GitHub Actions in the bucket repo so Scoop's built-in `excavator` workflow automatically runs `checkver` and `autoupdate` against GitHub Releases and `SHA256SUMS.txt`. Note: Scoop's `autoupdate` only updates architecture keys already present under top-level `architecture`, so add top-level `architecture.arm64` and `autoupdate.architecture.arm64` together once `v1.1.0` ships.
 4. Users can then run:
    ```powershell
    scoop bucket add blizzardblast https://github.com/BlizzardBlast/scoop-bucket

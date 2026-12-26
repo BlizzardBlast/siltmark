@@ -71,7 +71,7 @@ jobs:
           Write-Host "Resolved release tag: $tag (version=$version, isTag=$isTag)"
 
       - name: Run workspace tests
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --target ${{ matrix.target }}
 
       - name: Build release binary
         run: cargo build --release --locked -p siltmark-cli --target ${{ matrix.target }}
@@ -158,7 +158,8 @@ jobs:
             $hash = (Get-FileHash -Path $z.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($z.Name)"
           }
-          $lines | Out-File -FilePath "dist/SHA256SUMS.txt" -Encoding ascii
+          $content = ($lines -join "`n") + "`n"
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist/SHA256SUMS.txt"), $content, [System.Text.UTF8Encoding]::new($false))
           Write-Host "Generated dist/SHA256SUMS.txt:"
           Get-Content "dist/SHA256SUMS.txt"
 
@@ -166,15 +167,20 @@ jobs:
         if: needs.build.outputs.is_tag == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.build.outputs.tag }}
         shell: pwsh
         run: |
           $assets = @(Get-ChildItem -Path "dist" -Filter "siltmark-*.zip" | Sort-Object Name | ForEach-Object { $_.FullName })
           $assets += (Resolve-Path "dist/SHA256SUMS.txt").Path
           gh release create "$env:RELEASE_TAG" @assets `
+            --repo "$env:GH_REPO" `
             --title "Siltmark $env:RELEASE_TAG" `
             --verify-tag `
             --generate-notes
+          if ($LASTEXITCODE -ne 0) {
+            throw "gh release create failed with exit code $LASTEXITCODE"
+          }
 
       - name: Check WinGet automation token
         id: winget_gate

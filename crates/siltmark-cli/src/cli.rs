@@ -37,6 +37,26 @@ pub enum Command {
     Completions(CompletionsArgs),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[value(rename_all = "lowercase")]
+pub enum AlgoArg {
+    Lzx,
+    Xpress16k,
+    Xpress8k,
+    Xpress4k,
+}
+
+impl From<AlgoArg> for CompressionAlgorithm {
+    fn from(value: AlgoArg) -> Self {
+        match value {
+            AlgoArg::Lzx => Self::Lzx,
+            AlgoArg::Xpress16k => Self::Xpress16k,
+            AlgoArg::Xpress8k => Self::Xpress8k,
+            AlgoArg::Xpress4k => Self::Xpress4k,
+        }
+    }
+}
+
 #[derive(Debug, clap::Args)]
 pub struct CompletionsArgs {
     /// Target shell to generate completions for
@@ -59,15 +79,15 @@ pub struct ScanArgs {
     pub json: bool,
 
     /// Minimum allocated artifact size (e.g., 50MB, 1GiB, 4096B)
-    #[arg(long, value_parser = parse_human_size)]
+    #[arg(long, value_parser = parse_human_size, value_hint = clap::ValueHint::Other)]
     pub min_size: Option<u64>,
 
     /// Minimum project dormancy age (e.g., 7d, 2w, 48h)
-    #[arg(long, value_parser = parse_human_duration_days)]
+    #[arg(long, value_parser = parse_human_duration_days, value_hint = clap::ValueHint::Other)]
     pub min_age: Option<u64>,
 
     /// Comma-separated ecosystem filter (rust,node,python,dotnet,java,cpp,flutter,zig)
-    #[arg(long, value_parser = parse_ecosystem_csv)]
+    #[arg(long, value_parser = parse_ecosystem_csv, value_hint = clap::ValueHint::Other)]
     pub ecosystem: Option<Vec<Ecosystem>>,
 }
 
@@ -94,19 +114,19 @@ pub struct CompactArgs {
     pub mft: bool,
 
     /// WOF compression algorithm (lzx, xpress16k, xpress8k, xpress4k; defaults to config or lzx)
-    #[arg(long)]
-    pub algo: Option<CompressionAlgorithm>,
+    #[arg(long, value_enum, ignore_case = true)]
+    pub algo: Option<AlgoArg>,
 
     /// Minimum allocated artifact size (e.g., 50MB, 1GiB, 4096B)
-    #[arg(long, value_parser = parse_human_size)]
+    #[arg(long, value_parser = parse_human_size, value_hint = clap::ValueHint::Other)]
     pub min_size: Option<u64>,
 
     /// Minimum project dormancy age (e.g., 7d, 2w, 48h)
-    #[arg(long, value_parser = parse_human_duration_days)]
+    #[arg(long, value_parser = parse_human_duration_days, value_hint = clap::ValueHint::Other)]
     pub min_age: Option<u64>,
 
     /// Comma-separated ecosystem filter (rust,node,python,dotnet,java,cpp,flutter,zig)
-    #[arg(long, value_parser = parse_ecosystem_csv)]
+    #[arg(long, value_parser = parse_ecosystem_csv, value_hint = clap::ValueHint::Other)]
     pub ecosystem: Option<Vec<Ecosystem>>,
 
     /// Apply compaction changes (default is dry-run)
@@ -118,7 +138,7 @@ pub struct CompactArgs {
     pub dry_run: bool,
 
     /// Worker thread count for parallel compaction
-    #[arg(long, value_parser = parse_positive_threads)]
+    #[arg(long, value_parser = parse_positive_threads, value_hint = clap::ValueHint::Other)]
     pub threads: Option<usize>,
 
     /// Recompress files already WOF-compacted with a different algorithm
@@ -150,15 +170,15 @@ pub struct DecompressArgs {
     pub mft: bool,
 
     /// Minimum allocated artifact size (e.g., 50MB, 1GiB, 4096B)
-    #[arg(long, value_parser = parse_human_size)]
+    #[arg(long, value_parser = parse_human_size, value_hint = clap::ValueHint::Other)]
     pub min_size: Option<u64>,
 
     /// Minimum project dormancy age (e.g., 7d, 2w, 48h)
-    #[arg(long, value_parser = parse_human_duration_days)]
+    #[arg(long, value_parser = parse_human_duration_days, value_hint = clap::ValueHint::Other)]
     pub min_age: Option<u64>,
 
     /// Comma-separated ecosystem filter (rust,node,python,dotnet,java,cpp,flutter,zig)
-    #[arg(long, value_parser = parse_ecosystem_csv)]
+    #[arg(long, value_parser = parse_ecosystem_csv, value_hint = clap::ValueHint::Other)]
     pub ecosystem: Option<Vec<Ecosystem>>,
 
     /// Apply decompression changes (default is dry-run)
@@ -170,7 +190,7 @@ pub struct DecompressArgs {
     pub dry_run: bool,
 
     /// Worker thread count for parallel decompression
-    #[arg(long, value_parser = parse_positive_threads)]
+    #[arg(long, value_parser = parse_positive_threads, value_hint = clap::ValueHint::Other)]
     pub threads: Option<usize>,
 
     /// Include artifacts with unknown dormancy when `--min-age` is set
@@ -202,15 +222,15 @@ pub struct PurgeArgs {
     pub permanent: bool,
 
     /// Minimum allocated artifact size (e.g., 50MB, 1GiB, 4096B)
-    #[arg(long, value_parser = parse_human_size)]
+    #[arg(long, value_parser = parse_human_size, value_hint = clap::ValueHint::Other)]
     pub min_size: Option<u64>,
 
     /// Minimum project dormancy age (e.g., 7d, 2w, 48h)
-    #[arg(long, value_parser = parse_human_duration_days)]
+    #[arg(long, value_parser = parse_human_duration_days, value_hint = clap::ValueHint::Other)]
     pub min_age: Option<u64>,
 
     /// Comma-separated ecosystem filter (rust,node,python,dotnet,java,cpp,flutter,zig)
-    #[arg(long, value_parser = parse_ecosystem_csv)]
+    #[arg(long, value_parser = parse_ecosystem_csv, value_hint = clap::ValueHint::Other)]
     pub ecosystem: Option<Vec<Ecosystem>>,
 
     /// Apply purge deletions (default is dry-run)
@@ -241,23 +261,23 @@ pub struct UiArgs {
     pub mft: bool,
 
     /// Minimum allocated artifact size (e.g., 50MB, 1GiB, 4096B)
-    #[arg(long, value_parser = parse_human_size)]
+    #[arg(long, value_parser = parse_human_size, value_hint = clap::ValueHint::Other)]
     pub min_size: Option<u64>,
 
     /// Minimum project dormancy age (e.g., 7d, 2w, 48h)
-    #[arg(long, value_parser = parse_human_duration_days)]
+    #[arg(long, value_parser = parse_human_duration_days, value_hint = clap::ValueHint::Other)]
     pub min_age: Option<u64>,
 
     /// Comma-separated ecosystem filter (rust,node,python,dotnet,java,cpp,flutter,zig)
-    #[arg(long, value_parser = parse_ecosystem_csv)]
+    #[arg(long, value_parser = parse_ecosystem_csv, value_hint = clap::ValueHint::Other)]
     pub ecosystem: Option<Vec<Ecosystem>>,
 
     /// Default WOF compression algorithm for TUI compaction (lzx, xpress16k, xpress8k, xpress4k)
-    #[arg(long)]
-    pub algo: Option<CompressionAlgorithm>,
+    #[arg(long, value_enum, ignore_case = true)]
+    pub algo: Option<AlgoArg>,
 
     /// Worker thread count for parallel compaction/decompression
-    #[arg(long, value_parser = parse_positive_threads)]
+    #[arg(long, value_parser = parse_positive_threads, value_hint = clap::ValueHint::Other)]
     pub threads: Option<usize>,
 }
 

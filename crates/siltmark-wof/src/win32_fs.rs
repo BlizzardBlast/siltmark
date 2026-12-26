@@ -59,10 +59,10 @@ pub const DECOMPRESS_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_STREAM_INFO_BYTES: usize = 1024 * 1024;
 
 /// RAII wrapper around a Win32 `FindFirstFileExW` search handle.
-pub struct FindHandle(HANDLE);
+struct FindHandle(HANDLE);
 
 impl FindHandle {
-    pub fn new(raw: HANDLE) -> Option<Self> {
+    fn new(raw: HANDLE) -> Option<Self> {
         if raw.is_invalid() || raw.0.is_null() {
             None
         } else {
@@ -70,7 +70,7 @@ impl FindHandle {
         }
     }
 
-    pub fn raw(&self) -> HANDLE {
+    fn raw(&self) -> HANDLE {
         self.0
     }
 }
@@ -162,7 +162,7 @@ pub fn to_wide_null(os: &OsStr) -> Vec<u16> {
     wide
 }
 
-pub fn owned_from_raw(raw: HANDLE) -> Option<OwnedHandle> {
+fn owned_from_raw(raw: HANDLE) -> Option<OwnedHandle> {
     if raw == INVALID_HANDLE_VALUE || raw.0.is_null() {
         return None;
     }

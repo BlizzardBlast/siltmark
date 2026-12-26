@@ -99,31 +99,219 @@ fn cli_mft_flag_respects_elevation_gate() {
 }
 
 #[test]
-fn cli_completions_generates_powershell_and_bash_scripts() {
-    let ps = bin().args(["completions", "powershell"]).output().unwrap();
-    assert_eq!(
-        ps.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&ps.stderr)
-    );
-    let ps_stdout = String::from_utf8_lossy(&ps.stdout);
-    assert!(ps_stdout.contains("Register-ArgumentCompleter"));
-    assert!(ps_stdout.contains("siltmark"));
+fn cli_completions_supports_all_shells_and_algo_values() {
+    let cases = [
+        ("powershell", "Register-ArgumentCompleter"),
+        ("bash", "_siltmark"),
+        ("zsh", "#compdef siltmark"),
+        ("fish", "complete -c siltmark"),
+        ("elvish", "set edit:completion:arg-completer[siltmark]"),
+    ];
+    for (shell, marker) in cases {
+        let out = bin().args(["completions", shell]).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "shell={shell} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(marker),
+            "shell={shell} missing marker {marker}"
+        );
+        // `powershell` and `elvish` static `clap_complete` generators do not emit flag value lists.
+        match shell {
+            "powershell" => {
+                let comp_block = stdout
+                    .split("'siltmark;completions' {")
+                    .nth(1)
+                    .and_then(|rest| rest.split("break").next())
+                    .unwrap_or("");
+                assert!(
+                    !comp_block.is_empty() && !comp_block.contains("--config"),
+                    "powershell completions block should exist and omit --config:\n{comp_block}"
+                );
+            }
+            "bash" => {
+                let algo_block = stdout
+                    .split("--algo)")
+                    .nth(1)
+                    .and_then(|rest| rest.split(";;").next())
+                    .unwrap_or("");
+                assert!(
+                    !algo_block.contains("compgen -f"),
+                    "bash --algo completion should not fall back to filenames:\n{algo_block}"
+                );
+                for algo in ["lzx", "xpress16k", "xpress8k", "xpress4k"] {
+                    assert!(
+                        algo_block.contains(algo),
+                        "bash --algo block missing candidate {algo}:\n{algo_block}"
+                    );
+                }
+                let comp_block = stdout
+                    .split("siltmark__subcmd__completions)")
+                    .nth(1)
+                    .and_then(|rest| rest.split("return 0").next())
+                    .unwrap_or("");
+                assert!(
+                    !comp_block.is_empty() && !comp_block.contains("--config"),
+                    "bash completions subcommand block should exist and omit --config:\n{comp_block}"
+                );
+                let scan_block = stdout
+                    .split("siltmark__subcmd__scan)")
+                    .nth(1)
+                    .and_then(|rest| rest.split("return 0").next())
+                    .unwrap_or("");
+                assert!(
+                    scan_block.contains("--config"),
+                    "bash scan subcommand block should retain --config:\n{scan_block}"
+                );
+            }
+            "zsh" => {
+                assert!(
+                    stdout.contains(":ALGO:(lzx xpress16k xpress8k xpress4k)"),
+                    "zsh missing --algo value list"
+                );
+                let comp_block = stdout
+                    .split("(completions)")
+                    .nth(1)
+                    .and_then(|rest| rest.split(";;").next())
+                    .unwrap_or("");
+                assert!(
+                    !comp_block.is_empty() && !comp_block.contains("--config"),
+                    "zsh completions block should exist and omit --config:\n{comp_block}"
+                );
+            }
+            "fish" => {
+                assert!(
+                    stdout.contains(r#"-a "lzx\t''"#)
+                        && stdout.contains(r"xpress16k\t''")
+                        && stdout.contains(r"xpress8k\t''")
+                        && stdout.contains(r#"xpress4k\t''""#),
+                    "fish missing --algo value list"
+                );
+                assert!(
+                    !stdout.contains("using_subcommand completions\" -l config"),
+                    "fish completions should omit --config"
+                );
+            }
+            "elvish" => {
+                let comp_block = stdout
+                    .split("&'siltmark;completions'= {")
+                    .nth(1)
+                    .and_then(|rest| rest.split('}').next())
+                    .unwrap_or("");
+                assert!(
+                    !comp_block.is_empty() && !comp_block.contains("--config"),
+                    "elvish completions block should exist and omit --config:\n{comp_block}"
+                );
+            }
+            _ => {}
+        }
+    }
 
-    let bash = bin().args(["completions", "bash"]).output().unwrap();
-    assert_eq!(
-        bash.status.code(),
-        Some(0),
-        "stderr: {}",
-        String::from_utf8_lossy(&bash.stderr)
+    let comp_help = bin().args(["completions", "--help"]).output().unwrap();
+    assert_eq!(comp_help.status.code(), Some(0));
+    assert!(
+        !String::from_utf8_lossy(&comp_help.stdout).contains("--config"),
+        "completions --help should not advertise --config"
     );
-    let bash_stdout = String::from_utf8_lossy(&bash.stdout);
-    assert!(bash_stdout.contains("_siltmark"));
 
     let bad = bin()
         .args(["completions", "invalid-shell"])
         .output()
         .unwrap();
     assert_eq!(bad.status.code(), Some(2));
+}
+
+#[test]
+fn cli_completions_config_isolation_broken_pipe_and_case_insensitive_algo() {
+    // 1. Malformed %APPDATA%\siltmark\config.toml must NOT break default completions.
+    let tmp = TempDir::new();
+    let cfg_dir = tmp.0.join("siltmark");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(cfg_dir.join("config.toml"), b"this is not valid toml = [").unwrap();
+    let ok = bin()
+        .env("APPDATA", &tmp.0)
+        .args(["completions", "powershell"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    // 2. Explicit --config with `completions` must fail with exit code 2.
+    let explicit_cfg = bin()
+        .args(["--config", "missing.toml", "completions", "powershell"])
+        .output()
+        .unwrap();
+    assert_eq!(explicit_cfg.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&explicit_cfg.stderr).contains("--config"),
+        "stderr: {}",
+        String::from_utf8_lossy(&explicit_cfg.stderr)
+    );
+
+    // 3. BrokenPipe on stdout exits 0 with empty stderr (both `completions` and `--json`).
+    let mut child = bin()
+        .args(["completions", "powershell"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let pipe_out = child.wait_with_output().unwrap();
+    assert_eq!(
+        pipe_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&pipe_out.stderr)
+    );
+    assert!(
+        pipe_out.stderr.is_empty(),
+        "unexpected stderr on BrokenPipe: {}",
+        String::from_utf8_lossy(&pipe_out.stderr)
+    );
+
+    let json_dir = tmp.0.join("pipe_proj");
+    fs::create_dir_all(json_dir.join("target/debug")).unwrap();
+    fs::write(json_dir.join("Cargo.toml"), b"[package]\nname = \"pipe\"\n").unwrap();
+    fs::write(json_dir.join("target/debug/a.bin"), vec![1u8; 4096]).unwrap();
+    let mut json_child = bin()
+        .args(["scan", "--json"])
+        .arg(&json_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(json_child.stdout.take());
+    let json_pipe_out = json_child.wait_with_output().unwrap();
+    assert_eq!(
+        json_pipe_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&json_pipe_out.stderr)
+    );
+    assert!(
+        json_pipe_out.stderr.is_empty(),
+        "unexpected stderr on scan --json BrokenPipe: {}",
+        String::from_utf8_lossy(&json_pipe_out.stderr)
+    );
+
+    // 4. Case-insensitive `--algo LZX` continues to parse cleanly.
+    let dry = bin()
+        .args(["compact", "--algo", "LZX", "--dry-run"])
+        .arg(&tmp.0)
+        .output()
+        .unwrap();
+    assert_eq!(
+        dry.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
 }

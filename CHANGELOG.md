@@ -7,10 +7,10 @@ All notable changes to Siltmark are documented in this file.
 Polish, ARM64 Windows support, and package-manager distribution.
 
 ### Added
-- **Shell Tab Completions:** New `siltmark completions <shell>` subcommand (`powershell`, `bash`, `zsh`, `fish`, `elvish`) powered by `clap_complete`, dispatched before user config loading with file/directory `ValueHint` annotations.
+- **Shell Tab Completions:** New `siltmark completions <shell>` subcommand (`powershell`, `bash`, `zsh`, `fish`, `elvish`) powered by `clap_complete`, with `ValueEnum` `--algo` candidates, file/directory/scalar `ValueHint` annotations, clean `BrokenPipe` exit handling (including `--json` outputs), `%APPDATA%\siltmark\config.toml` bypass, and hidden/rejected explicit `--config` (Exit Code `2`).
 - **Windows PE Version Metadata:** `crates/siltmark-cli/build.rs` embeds `ProductName`, `FileDescription`, `FileVersion`, `ProductVersion`, `OriginalFilename`, `InternalName`, and `LegalCopyright` into `siltmark.exe` via `winresource` (`default-features = false`, `compile_for("siltmark")`).
 - **ARM64 Windows Releases:** `.github/workflows/release.yml` now builds and tests both `x86_64-pc-windows-msvc` (`windows-latest`) and `aarch64-pc-windows-msvc` (`windows-11-arm`), verifies PE metadata and completions, and emits a unified `SHA256SUMS.txt`.
-- **Package Manager & `crates.io` Readiness:** Added `[package.metadata.binstall]` and full `crates.io` workspace metadata, `packaging/scoop/siltmark.json` (with `64bit`/`arm64` `autoupdate`), WinGet `1.10.0` manifests under `packaging/winget/manifests/b/BlizzardBlast/Siltmark/1.0.0/`, optional `WINGET_TOKEN`-gated `winget-releaser` automation, and `packaging/README.md`.
+- **Package Manager & `crates.io` Readiness:** Added `[package.metadata.binstall]`, `[package.metadata.docs.rs]`, and full `crates.io` workspace metadata, `packaging/scoop/siltmark.json` (targeting live `v1.0.0` `64bit`; `arm64` is added after `v1.1.0` ships), WinGet `1.10.0` manifests under `packaging/winget/manifests/b/BlizzardBlast/Siltmark/1.0.0/`, optional `WINGET_TOKEN`-gated `winget-releaser` automation, and `packaging/README.md`.
 - **Documentation & Security:** Added `docs/assets/tui-preview.svg` embedded in `README.md`, `SECURITY.md` (with SHA256 verification and SmartScreen/SignPath guidance), and updated `CLI_REFERENCE.md`, `PRD.md`, and `ARCHITECTURE.md`.
 
 ### Changed
