@@ -805,7 +805,6 @@ dependencies = [
  "ntfs-reader",
  "rayon",
  "siltmark-core",
- "thiserror",
  "windows",
 ]
 
@@ -816,6 +815,7 @@ dependencies = [
  "rayon",
  "siltmark-core",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

@@ -1,17 +1,20 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use ntfs_reader::{MftScan, NtfsAttributeType, NtfsFile, NtfsReaderError, ROOT_RECORD, Volume};
+use ntfs_reader::{
+    ExtentLocation, MftScan, NtfsAttributeType, NtfsFile, NtfsReaderError, ROOT_RECORD, Volume,
+};
 use siltmark_core::{
-    ActivityReader, ActivityRecord, ActivitySource, ArtifactGroup, ArtifactMatch,
-    CancellationToken, DetectorRegistry, DirContext, DormancyBand, DormancyScorer, FileId,
-    FileIdentity, GlobalSizeAggregator, HardlinkLedger, ProgressEvent, ProgressSink, ScanError,
-    ScanRequest, ScanSnapshot, SharedFileEntry, SizeMetrics, SkipReason, SystemDenyList,
-    VerbatimPath, VolumeIdentity, VolumeScanner, collapse_overlapping_roots, rollup_outer_wins,
+    ActivityReader, ActivitySource, ArtifactGroup, ArtifactMatch, CancellationToken,
+    DetectorRegistry, DirContext, DormancyBand, FileId, FileIdentity, GlobalSizeAggregator,
+    HardlinkLedger, ProgressEvent, ProgressSink, ScanError, ScanRequest, ScanSnapshot,
+    SharedFileEntry, SizeMetrics, SkipReason, SystemDenyList, VerbatimPath, VolumeIdentity,
+    VolumeScanner, rollup_outer_wins,
 };
 
+use crate::scanner::{canonicalize_and_validate_roots, finalize_artifacts};
 use crate::usn_activity::{DirParentIndex, UsnActivityReader, merge_activity_map};
 use crate::win32;
 
@@ -56,7 +59,6 @@ struct DetectionOutput {
     candidates: Vec<MatchedArtifact>,
     blocked_dirs: HashSet<u64>,
     deferred_blocked_skips: Vec<(u64, SkipReason)>,
-    skipped: BTreeMap<SkipReason, u64>,
     resolved_paths: HashMap<u64, Option<VerbatimPath>>,
 }
 
@@ -67,7 +69,9 @@ struct PassBOutput {
 
 /// Elevated raw `$MFT` streaming scanner backed by `ntfs-reader::MftScan`.
 ///
-/// Runs two sequential chunked passes over `$MFT`:
+/// Runs two logical phases via separate `MftScan::new` instances (`ntfs-reader` 0.6.0 does not
+/// expose a rewind API, so each `MftScan::new` builds its internal side store over `$MFT` before
+/// streaming chunks):
 /// - **Pass A:** collects compact directory topology + marker-only filenames keyed by full
 ///   64-bit MFT file references, resolves scoped paths from `ROOT_RECORD` (5), enforces
 ///   `INV-02`/`INV-04`/`INV-05`, and detects artifacts.
@@ -92,9 +96,17 @@ impl MftVolumeScanner {
         progress: &dyn ProgressSink,
     ) -> Result<ScanSnapshot, ScanError> {
         let volume = Volume::new(image_path).map_err(|e| map_ntfs_err(image_path, e))?;
-        scan_volume_mft(
+        let drive_upper = drive_letter.to_ascii_uppercase();
+        let root_path = VerbatimPath::from_verbatim_str(&format!(r"\\?\{drive_upper}:\")).map_err(
+            |source| ScanError::InvalidPath {
+                path: PathBuf::from(format!(r"{drive_upper}:\")),
+                source,
+            },
+        )?;
+        let mut local_aggregator = GlobalSizeAggregator::new();
+        let mut snap = scan_volume_mft(
             &volume,
-            drive_letter,
+            &root_path,
             volume_id,
             scope_roots,
             request,
@@ -102,9 +114,12 @@ impl MftVolumeScanner {
             deny_list,
             activity_reader,
             false,
+            &mut local_aggregator,
             cancel,
             progress,
-        )
+        )?;
+        snap.total_sizes = local_aggregator.into_total();
+        Ok(snap)
     }
 }
 
@@ -124,29 +139,26 @@ impl VolumeScanner for MftVolumeScanner {
             request.roots.clone()
         };
 
-        let mut raw_roots = Vec::with_capacity(requested_roots.len());
-        for raw_root in &requested_roots {
-            let info = win32::canonicalize_dir_root(raw_root)?;
-            if deny_list.is_denied(&info.path) {
-                return Err(ScanError::DeniedRoot {
-                    path: raw_root.clone(),
-                });
-            }
-            if !info.filesystem.eq_ignore_ascii_case("NTFS") {
-                return Err(ScanError::Unsupported(
-                    "MFT scanning requires an NTFS volume",
-                ));
-            }
-            raw_roots.push(info);
-        }
+        let (canonical_roots, effective_deny) =
+            canonicalize_and_validate_roots(&requested_roots, deny_list, true)?;
 
-        // Collapse overlapping roots (shallowest wins).
-        let canonical_roots = collapse_overlapping_roots(raw_roots);
-
-        let mut by_volume: BTreeMap<(char, VolumeIdentity), Vec<VerbatimPath>> = BTreeMap::new();
+        let mut by_volume: BTreeMap<(VerbatimPath, VolumeIdentity), Vec<VerbatimPath>> =
+            BTreeMap::new();
         for info in &canonical_roots {
+            let mount_root = win32::resolve_volume_mount_root(&info.path)
+                .or_else(|| {
+                    let drive = info.path.drive_letter();
+                    let drive_root = PathBuf::from(format!(r"{drive}:\"));
+                    win32::canonicalize_dir_root(&drive_root)
+                        .ok()
+                        .filter(|d| d.volume == info.volume)
+                        .map(|d| d.path)
+                })
+                .ok_or(ScanError::Unsupported(
+                    "NTFS volume mount point could not be resolved to a mount root",
+                ))?;
             by_volume
-                .entry((info.path.drive_letter(), info.volume))
+                .entry((mount_root, info.volume))
                 .or_default()
                 .push(info.path.clone());
         }
@@ -155,30 +167,44 @@ impl VolumeScanner for MftVolumeScanner {
             roots: canonical_roots.into_iter().map(|r| r.path).collect(),
             ..ScanSnapshot::default()
         };
+        let mut global_aggregator = GlobalSizeAggregator::new();
 
-        for ((drive, vol_id), scope_roots) in by_volume {
+        for ((mount_root, vol_id), scope_roots) in by_volume {
             if cancel.is_cancelled() {
                 combined.cancelled = true;
                 break;
             }
-            let dev_path = format!(r"\\.\{drive}:");
+            let dev_path = scope_roots
+                .first()
+                .and_then(win32::resolve_volume_device_path)
+                .or_else(|| {
+                    let drive = mount_root.drive_letter();
+                    let drive_root = PathBuf::from(format!(r"{drive}:\"));
+                    win32::canonicalize_dir_root(&drive_root)
+                        .ok()
+                        .filter(|info| info.volume == vol_id)
+                        .map(|_| format!(r"\\.\{drive}:"))
+                })
+                .ok_or(ScanError::Unsupported(
+                    "NTFS volume mount point could not be resolved to a volume device",
+                ))?;
             let volume =
                 Volume::new(&dev_path).map_err(|e| map_ntfs_err(Path::new(&dev_path), e))?;
             let snap = scan_volume_mft(
                 &volume,
-                drive,
+                &mount_root,
                 vol_id,
                 &scope_roots,
                 request,
                 detectors,
-                deny_list,
+                &effective_deny,
                 activity_reader,
                 true,
+                &mut global_aggregator,
                 cancel,
                 progress,
             )?;
             combined.artifacts.extend(snap.artifacts);
-            combined.total_sizes.merge(&snap.total_sizes);
             for (reason, count) in snap.skipped {
                 *combined.skipped.entry(reason).or_insert(0) += count;
             }
@@ -187,6 +213,7 @@ impl VolumeScanner for MftVolumeScanner {
                 combined.cancelled = true;
             }
         }
+        combined.total_sizes = global_aggregator.into_total();
 
         combined.artifacts.sort_by(|a, b| {
             b.sizes
@@ -202,7 +229,7 @@ impl VolumeScanner for MftVolumeScanner {
 #[allow(clippy::too_many_arguments)]
 fn scan_volume_mft(
     volume: &Volume,
-    drive_letter: char,
+    root_path: &VerbatimPath,
     volume_id: VolumeIdentity,
     scope_roots: &[VerbatimPath],
     request: &ScanRequest,
@@ -210,18 +237,11 @@ fn scan_volume_mft(
     deny_list: &SystemDenyList,
     activity_reader: &dyn ActivityReader,
     use_live_usn: bool,
+    aggregator: &mut GlobalSizeAggregator,
     cancel: &CancellationToken,
     progress: &dyn ProgressSink,
 ) -> Result<ScanSnapshot, ScanError> {
     let cluster_size = volume.cluster_size().max(512);
-    let drive_upper = drive_letter.to_ascii_uppercase();
-    let root_path =
-        VerbatimPath::from_verbatim_str(&format!(r"\\?\{drive_upper}:\")).map_err(|source| {
-            ScanError::InvalidPath {
-                path: std::path::PathBuf::from(format!(r"{drive_upper}:\")),
-                source,
-            }
-        })?;
 
     for scope in scope_roots {
         progress.emit(ProgressEvent::ScanningRoot {
@@ -247,23 +267,25 @@ fn scan_volume_mft(
 
     let detection = detect_scoped_artifacts(
         root_ref,
-        &root_path,
+        root_path,
         &topology,
         scope_roots,
         detectors,
         deny_list,
         cancel,
     );
+    let mut skipped: BTreeMap<SkipReason, u64> = BTreeMap::new();
     if cancel.is_cancelled() {
+        for (_, reason) in detection.deferred_blocked_skips {
+            *skipped.entry(reason).or_insert(0) += 1;
+        }
         return Ok(ScanSnapshot {
             roots: scope_roots.to_vec(),
-            skipped: detection.skipped,
+            skipped,
             cancelled: true,
             ..ScanSnapshot::default()
         });
     }
-
-    let mut skipped = detection.skipped;
     let rolled_matches = rollup_outer_wins(
         detection
             .candidates
@@ -336,9 +358,11 @@ fn scan_volume_mft(
         root_ref,
         &topology.dir_table,
         &detection.blocked_dirs,
+        &detection.resolved_paths,
         &artifact_ref_to_idx,
         &mut dir_to_artifact,
         &mut ordered_matches,
+        deny_list,
         cancel,
     )?
     else {
@@ -358,14 +382,14 @@ fn scan_volume_mft(
     unique_projects.dedup();
 
     let mut activity_map = activity_reader.read_activity(&unique_projects, deny_list, cancel);
-    if use_live_usn && !cancel.is_cancelled() {
+    if use_live_usn && !activity_reader.includes_usn_for_root(root_path) && !cancel.is_cancelled() {
         let dir_index = build_dir_parent_index(
             &topology.dir_table,
             detection.resolved_paths,
             &detection.blocked_dirs,
         );
-        let usn_map = UsnActivityReader::read_usn_with_index(
-            drive_upper,
+        let usn_map = UsnActivityReader::read_usn_for_volume(
+            volume.clone(),
             &dir_index,
             &unique_projects,
             cancel,
@@ -380,6 +404,7 @@ fn scan_volume_mft(
         &pass_b,
         &activity_map,
         skipped,
+        aggregator,
         cancel,
     ))
 }
@@ -393,6 +418,9 @@ fn collect_mft_topology(
     let mut dir_table: HashMap<u64, DirNode> = HashMap::new();
     let mut markers_by_parent: HashMap<u64, Vec<String>> = HashMap::new();
 
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
     let mut scan = MftScan::new(volume.clone()).map_err(|e| map_ntfs_err(volume.path(), e))?;
     while let Some(chunk) = scan
         .next_chunk()
@@ -506,7 +534,6 @@ fn detect_scoped_artifacts(
     let mut candidates: Vec<MatchedArtifact> = Vec::new();
     let mut blocked_dirs: HashSet<u64> = HashSet::new();
     let mut deferred_blocked_skips: Vec<(u64, SkipReason)> = Vec::new();
-    let mut skipped: BTreeMap<SkipReason, u64> = BTreeMap::new();
 
     for dir_ref in dir_refs {
         if cancel.is_cancelled() {
@@ -556,11 +583,18 @@ fn detect_scoped_artifacts(
         };
         if deny_list.is_denied(&dir_path) {
             blocked_dirs.insert(dir_ref);
+            blocked_ancestor_cache.insert(dir_ref, true);
             if let Some(parent_path) = dir_path.parent()
                 && in_scope(&parent_path, scope_roots)
+                && !has_blocked_ancestor(
+                    node.parent_reference,
+                    root_ref,
+                    &topology.dir_table,
+                    &mut blocked_ancestor_cache,
+                )
                 && !deny_list.is_denied(&parent_path)
             {
-                *skipped.entry(SkipReason::DeniedSystemPath).or_insert(0) += 1;
+                deferred_blocked_skips.push((node.parent_reference, SkipReason::DeniedSystemPath));
             }
             continue;
         }
@@ -609,7 +643,6 @@ fn detect_scoped_artifacts(
         candidates,
         blocked_dirs,
         deferred_blocked_skips,
-        skipped,
         resolved_paths,
     }
 }
@@ -650,9 +683,11 @@ fn aggregate_artifact_files(
     root_ref: u64,
     dir_table: &HashMap<u64, DirNode>,
     blocked_dirs: &HashSet<u64>,
+    resolved_paths: &HashMap<u64, Option<VerbatimPath>>,
     artifact_ref_to_idx: &HashMap<u64, usize>,
     dir_to_artifact: &mut HashMap<u64, Option<usize>>,
     ordered_matches: &mut [ArtifactMatch],
+    deny_list: &SystemDenyList,
     cancel: &CancellationToken,
 ) -> Result<Option<PassBOutput>, ScanError> {
     let mut ledgers: Vec<HardlinkLedger> = (0..ordered_matches.len())
@@ -662,6 +697,9 @@ fn aggregate_artifact_files(
         (0..ordered_matches.len()).map(|_| Vec::new()).collect();
     let mut max_mtimes: Vec<Option<SystemTime>> = vec![None; ordered_matches.len()];
 
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
     let mut scan = MftScan::new(volume.clone()).map_err(|e| map_ntfs_err(volume.path(), e))?;
     while let Some(chunk) = scan
         .next_chunk()
@@ -692,6 +730,20 @@ fn aggregate_artifact_files(
                     artifact_ref_to_idx,
                     dir_to_artifact,
                 ) {
+                    let link_name = link.to_os_string();
+                    let is_denied_file = link_name.eq_ignore_ascii_case(".git")
+                        || resolved_paths
+                            .get(&link.parent_reference())
+                            .and_then(Option::as_ref)
+                            .filter(|p| deny_list.contains_denied_prefix(p))
+                            .and_then(|p| p.join_segment(&link_name).ok())
+                            .is_some_and(|fp| deny_list.is_denied(&fp));
+                    if is_denied_file {
+                        if let Some(art) = ordered_matches.get_mut(idx) {
+                            *art.skipped.entry(SkipReason::DeniedSystemPath).or_insert(0) += 1;
+                        }
+                        continue;
+                    }
                     reached_artifacts.push(idx);
                 }
             }
@@ -735,6 +787,17 @@ fn aggregate_artifact_files(
                 }
             } else if fa.default_resident {
                 0
+            } else if win32::is_sparse(fa.attrs) {
+                match file.open_stream(None) {
+                    Ok(stream) => stream
+                        .extents()
+                        .iter()
+                        .filter(|e| matches!(e.location, ExtentLocation::Volume { .. }))
+                        .fold(0u64, |acc, e| {
+                            acc.saturating_add(round_up_cluster(e.length, cluster_size))
+                        }),
+                    Err(_) => round_up_cluster(fa.logical_bytes, cluster_size),
+                }
             } else {
                 round_up_cluster(fa.logical_bytes, cluster_size)
             };
@@ -802,6 +865,7 @@ fn build_dir_parent_index(
     DirParentIndex::new(parents_map, paths_map)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_snapshot(
     scope_roots: &[VerbatimPath],
     request: &ScanRequest,
@@ -809,69 +873,30 @@ fn finalize_snapshot(
     pass_b: &PassBOutput,
     activity_map: &siltmark_core::ActivityMap,
     mut skipped: BTreeMap<SkipReason, u64>,
+    aggregator: &mut GlobalSizeAggregator,
     cancel: &CancellationToken,
 ) -> ScanSnapshot {
-    let scorer = DormancyScorer::default();
-    let now = SystemTime::now();
-    let mut artifacts = Vec::new();
-    let mut aggregator = GlobalSizeAggregator::new();
-
-    for (idx, mut artifact) in ordered_matches.into_iter().enumerate() {
-        if !request.matches_ecosystem(artifact.ecosystem) {
-            continue;
-        }
-        if artifact.sizes.allocated_bytes < request.min_size_bytes {
-            continue;
-        }
-
-        let fallback_mtime = pass_b.max_mtimes.get(idx).copied().flatten();
-        let record = activity_map
-            .get(&artifact.project_root)
-            .copied()
-            .filter(|r| r.last_active.is_some())
-            .or_else(|| {
-                fallback_mtime.map(|ts| ActivityRecord {
-                    last_active: Some(ts),
-                    source: ActivitySource::ArtifactMtime,
-                })
-            });
-        let (band, age_days, source) = scorer.score(now, record.as_ref());
-        artifact.dormancy_band = band;
-        artifact.age_days = age_days;
-        artifact.activity_source = source;
-
-        if let Some(min_age) = request.min_age_days {
-            match age_days {
-                Some(age) if age >= min_age => {}
-                _ => continue,
-            }
-        }
-
-        let shared_list = pass_b
-            .shared_files_by_idx
-            .get(idx)
-            .map_or(&[][..], Vec::as_slice);
-        aggregator.fold_artifact(&artifact.sizes, shared_list);
-
-        for (reason, count) in &artifact.skipped {
-            *skipped.entry(*reason).or_insert(0) += *count;
-        }
-        artifacts.push(artifact);
-    }
-
-    artifacts.sort_by(|a, b| {
-        b.sizes
-            .allocated_bytes
-            .cmp(&a.sizes.allocated_bytes)
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    let groups = ArtifactGroup::from_matches(&artifacts);
+    let (artifacts, groups) = finalize_artifacts(
+        request,
+        ordered_matches,
+        activity_map,
+        |idx, _| pass_b.max_mtimes.get(idx).copied().flatten(),
+        |idx, _| {
+            pass_b
+                .shared_files_by_idx
+                .get(idx)
+                .map_or(&[][..], Vec::as_slice)
+        },
+        &mut skipped,
+        aggregator,
+        cancel,
+    );
 
     ScanSnapshot {
         roots: scope_roots.to_vec(),
         artifacts,
         groups,
-        total_sizes: aggregator.into_total(),
+        total_sizes: SizeMetrics::default(),
         skipped,
         warnings: Vec::new(),
         cancelled: cancel.is_cancelled(),

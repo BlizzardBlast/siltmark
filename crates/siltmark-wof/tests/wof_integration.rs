@@ -606,3 +606,73 @@ fn purge_trash_refuses_artifact_containing_denied_prefix() {
     );
     assert!(keep_file.exists(), "protected nested file must survive");
 }
+
+#[test]
+fn parallel_hardlink_compact_and_decompress_do_not_self_lock() {
+    let tmp = TestTempDir::new("hl_parallel");
+    let dir = tmp.0.join("artifact");
+    fs::create_dir_all(&dir).unwrap();
+    let base = dir.join("hl_0.bin");
+    fs::write(&base, vec![b'H'; 256 * 1024]).unwrap();
+    for i in 1..4 {
+        fs::hard_link(&base, dir.join(format!("hl_{i}.bin"))).unwrap();
+    }
+    let dir_vp = TestTempDir::verbatim(&dir);
+    let backend = WofCompactionBackend::new(SystemDenyList::default_windows());
+    let cancel = CancellationToken::new();
+
+    let compacted = backend
+        .compact_dir(
+            &dir_vp,
+            CompressionAlgorithm::Xpress16k,
+            false,
+            true,
+            Some(4),
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(
+        compacted.skipped.get(&SkipReason::Locked).copied(),
+        None,
+        "parallel hardlinks must not trigger self-contention Locked: {:?}",
+        compacted.skipped
+    );
+    assert_eq!(compacted.files_modified, 1);
+
+    let decompressed = backend.decompress_dir(&dir_vp, Some(4), &cancel).unwrap();
+    assert_eq!(
+        decompressed.skipped.get(&SkipReason::Locked).copied(),
+        None,
+        "parallel hardlink decompress must not trigger Locked: {:?}",
+        decompressed.skipped
+    );
+    assert_eq!(decompressed.files_modified, 1);
+}
+
+#[test]
+fn check_decompress_headroom_handles_uncompressed_slack_and_wof_files() {
+    let tmp = TestTempDir::new("headroom_mix");
+    let dir = tmp.0.join("artifact");
+    fs::create_dir_all(&dir).unwrap();
+    for i in 0..8 {
+        fs::write(dir.join(format!("small_{i}.txt")), b"tiny").unwrap();
+    }
+    let wof_file = dir.join("big.bin");
+    fs::write(&wof_file, vec![b'W'; 256 * 1024]).unwrap();
+
+    let dir_vp = TestTempDir::verbatim(&dir);
+    let backend = WofCompactionBackend::new(SystemDenyList::default_windows());
+    let cancel = CancellationToken::new();
+
+    backend
+        .compact(
+            &TestTempDir::verbatim(&wof_file),
+            CompressionAlgorithm::Lzx,
+            false,
+            false,
+        )
+        .unwrap();
+    backend
+        .check_decompress_headroom(&[dir_vp], &cancel)
+        .unwrap();
+}

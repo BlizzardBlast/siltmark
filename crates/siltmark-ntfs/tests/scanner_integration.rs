@@ -43,6 +43,12 @@ impl Drop for TestTempDir {
     }
 }
 
+fn is_win_dir(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+    meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0
+}
+
 fn remove_tree_safe(path: &Path) {
     let verbatim = if path.to_string_lossy().starts_with(r"\\?\") {
         path.to_path_buf()
@@ -53,8 +59,9 @@ fn remove_tree_safe(path: &Path) {
         return;
     };
     // Remove junctions/symlinks without descending into their target.
+    // On Windows `FileType::is_dir()` is false for NTFS junctions, so inspect raw attributes.
     if meta.file_type().is_symlink() || is_win_reparse_point(&meta) {
-        if meta.is_dir() {
+        if is_win_dir(&meta) {
             let _ = fs::remove_dir(&verbatim);
         } else {
             let _ = fs::remove_file(&verbatim);
@@ -602,5 +609,61 @@ fn reads_relative_git_worktree_metadata() {
     assert_eq!(
         snap.artifacts[0].activity_source,
         siltmark_core::ActivitySource::GitMetadata
+    );
+}
+
+#[test]
+fn ignores_git_logs_junction_in_activity_reader() {
+    use std::time::Duration;
+
+    let tmp = TestTempDir::new("git_logs_junc");
+    let r = tmp.path();
+    let external = r.join("external_fresh");
+    write_file(&external.join("HEAD"), b"000000 ref: refs/heads/main\n");
+
+    let app = r.join("repo");
+    let cargo = app.join("Cargo.toml");
+    let bin = app.join("target/debug/app.exe");
+    let git_index = app.join(".git/index");
+    let git_head = app.join(".git/HEAD");
+    write_file(&cargo, b"[package]\nname=\"j\"\n");
+    write_file(&bin, &vec![1u8; 4096]);
+    write_file(&git_index, b"old");
+    write_file(&git_head, b"ref: refs/heads/main\n");
+
+    let junc = app.join(".git").join("logs");
+    let status = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junc)
+        .arg(&external)
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "mklink /J failed: stderr={}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    let old_time = SystemTime::now() - Duration::from_secs(60 * 86_400);
+    for p in [&cargo, &bin, &git_index, &git_head] {
+        fs::File::options()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+    }
+
+    let snap = run_scan(&app, &CancellationToken::new());
+    assert_eq!(snap.artifacts.len(), 1);
+    assert_eq!(
+        snap.artifacts[0].dormancy_band,
+        siltmark_core::DormancyBand::Dormant,
+        ".git\\logs junction must not refresh project dormancy"
+    );
+    assert!(
+        snap.artifacts[0].age_days.unwrap_or(0) >= 59,
+        "expected age >= 59, got {:?}",
+        snap.artifacts[0].age_days
     );
 }

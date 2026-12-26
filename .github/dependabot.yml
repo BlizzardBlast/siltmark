@@ -10,8 +10,10 @@ updates:
           - "minor"
           - "patch"
     ignore:
-      # Keep windows aligned with ntfs-reader 0.6.x until both are updated together.
+      # Keep windows/windows-core aligned with ntfs-reader 0.6.x until updated together.
       - dependency-name: "windows"
+        versions: [">= 0.63.0"]
+      - dependency-name: "windows-core"
         versions: [">= 0.63.0"]
 
   - package-ecosystem: "github-actions"

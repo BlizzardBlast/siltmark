@@ -1,4 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use siltmark_core::{
     CancellationToken, PurgeBackend, PurgeError, PurgeMode, PurgeOutcome, SkipReason,
@@ -15,9 +17,164 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::{
     FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE,
-    FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName,
+    FileOperation, IFileOperation, IFileOperationProgressSink, IShellItem,
+    SHCreateItemFromParsingName,
 };
-use windows::core::PCWSTR;
+use windows_core::PCWSTR;
+
+// SAFETY: `#[windows_core::implement]` generates the standard COM vtable and reference-counting
+// boilerplate for `IFileOperationProgressSink` (`INV-09` Recycle-Bin-only guard).
+#[allow(unsafe_code, clippy::ref_as_ptr, clippy::inline_always)]
+mod recycle_sink {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use windows::Win32::Foundation::E_ABORT;
+    use windows::Win32::UI::Shell::{
+        IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
+        TSF_DELETE_RECYCLE_IF_POSSIBLE,
+    };
+    use windows_core::{HRESULT, PCWSTR, Ref, Result as WinResult, implement};
+
+    /// Progress sink that aborts immediately if Windows Shell would permanently delete an item
+    /// instead of moving it to the Recycle Bin (`INV-09`).
+    #[implement(IFileOperationProgressSink)]
+    pub struct RecycleOnlyProgressSink {
+        pub deleted_without_recycle: Arc<AtomicBool>,
+    }
+
+    impl IFileOperationProgressSink_Impl for RecycleOnlyProgressSink_Impl {
+        fn StartOperations(&self) -> WinResult<()> {
+            Ok(())
+        }
+
+        fn FinishOperations(&self, _hrresult: HRESULT) -> WinResult<()> {
+            Ok(())
+        }
+
+        fn PreRenameItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: Ref<'_, IShellItem>,
+            _psznewname: &PCWSTR,
+        ) -> WinResult<()> {
+            Ok(())
+        }
+
+        fn PostRenameItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: Ref<'_, IShellItem>,
+            _psznewname: &PCWSTR,
+            _hrrename: HRESULT,
+            _psinewlycreated: Ref<'_, IShellItem>,
+        ) -> WinResult<()> {
+            Ok(())
+        }
+
+        fn PreMoveItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: Ref<'_, IShellItem>,
+            _psidestinationfolder: Ref<'_, IShellItem>,
+            _psznewname: &PCWSTR,
+        ) -> WinResult<()> {
+            Ok(())
+        }
+
+        fn PostMoveItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: Ref<'_, IShellItem>,
+            _psidestinationfolder: Ref<'_, IShellItem>,
+            _psznewname: &PCWSTR,
+            _hrmove: HRESULT,
+            _psinewlycreated: Ref<'_, IShellItem>,
+        ) -> WinResult<()> {
+            Ok(())
+        }
+
+        fn PreCopyItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: Ref<'_, IShellItem>,
+            _psidestinationfolder: Ref<'_, IShellItem>,
+            _psznewname: &PCWSTR,
+        ) -> WinResult<()> {
+            Ok(())
+        }
+
+        fn PostCopyItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: Ref<'_, IShellItem>,
+            _psidestinationfolder: Ref<'_, IShellItem>,
+            _psznewname: &PCWSTR,
+            _hrcopy: HRESULT,
+            _psinewlycreated: Ref<'_, IShellItem>,
+        ) -> WinResult<()> {
+            Ok(())
+        }
+
+        fn PreDeleteItem(&self, dwflags: u32, _psiitem: Ref<'_, IShellItem>) -> WinResult<()> {
+            if dwflags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0.cast_unsigned() == 0 {
+                return Err(E_ABORT.into());
+            }
+            Ok(())
+        }
+
+        fn PostDeleteItem(
+            &self,
+            _dwflags: u32,
+            _psiitem: Ref<'_, IShellItem>,
+            hrdelete: HRESULT,
+            psinewlycreated: Ref<'_, IShellItem>,
+        ) -> WinResult<()> {
+            if hrdelete.is_ok() && psinewlycreated.is_none() {
+                self.deleted_without_recycle.store(true, Ordering::Release);
+            }
+            Ok(())
+        }
+
+        fn PreNewItem(
+            &self,
+            _dwflags: u32,
+            _psidestinationfolder: Ref<'_, IShellItem>,
+            _psznewname: &PCWSTR,
+        ) -> WinResult<()> {
+            Ok(())
+        }
+
+        fn PostNewItem(
+            &self,
+            _dwflags: u32,
+            _psidestinationfolder: Ref<'_, IShellItem>,
+            _psznewname: &PCWSTR,
+            _psztemplatename: &PCWSTR,
+            _dwfileattributes: u32,
+            _hrnew: HRESULT,
+            _psinewitem: Ref<'_, IShellItem>,
+        ) -> WinResult<()> {
+            Ok(())
+        }
+
+        fn UpdateProgress(&self, _iworktotal: u32, _iworksofar: u32) -> WinResult<()> {
+            Ok(())
+        }
+
+        fn ResetTimer(&self) -> WinResult<()> {
+            Ok(())
+        }
+
+        fn PauseTimer(&self) -> WinResult<()> {
+            Ok(())
+        }
+
+        fn ResumeTimer(&self) -> WinResult<()> {
+            Ok(())
+        }
+    }
+}
 
 use crate::win32_fs::{self, ReadOnlyGuard};
 
@@ -87,10 +244,11 @@ impl Win32PurgeBackend {
         mode: PurgeMode,
         cancel: &CancellationToken,
     ) -> Result<PurgeOutcome, PurgeError> {
-        if self.deny_list.is_forbidden_artifact_root(path) {
+        let pre_deny = win32_fs::effective_deny_list(&self.deny_list, &[path]);
+        if pre_deny.is_forbidden_artifact_root(path) {
             return Err(PurgeError::Skipped(SkipReason::DeniedSystemPath));
         }
-        if self.deny_list.is_self_excluded(path) {
+        if pre_deny.is_self_excluded(path) {
             return Err(PurgeError::Skipped(SkipReason::SelfExcluded));
         }
 
@@ -117,10 +275,11 @@ impl Win32PurgeBackend {
         }
 
         let final_path = win32_fs::final_path_by_handle(&handle).map_err(code_to_purge_err)?;
-        if self.deny_list.is_forbidden_artifact_root(&final_path) {
+        let effective_deny = win32_fs::effective_deny_list(&self.deny_list, &[path, &final_path]);
+        if effective_deny.is_forbidden_artifact_root(&final_path) {
             return Err(PurgeError::Skipped(SkipReason::DeniedSystemPath));
         }
-        if self.deny_list.is_self_excluded(&final_path) {
+        if effective_deny.is_self_excluded(&final_path) {
             return Err(PurgeError::Skipped(SkipReason::SelfExcluded));
         }
         let expected_volume = win32_fs::query_file_id(&handle)
@@ -139,7 +298,7 @@ impl Win32PurgeBackend {
 
         match mode {
             PurgeMode::Trash => {
-                if self.deny_list.contains_denied_prefix(&final_path) {
+                if effective_deny.contains_denied_prefix(&final_path) {
                     return Err(PurgeError::Skipped(SkipReason::DeniedSystemPath));
                 }
                 purge_via_recycle_bin(&final_path)?;
@@ -153,16 +312,19 @@ impl Win32PurgeBackend {
                     cancelled: false,
                 })
             }
-            PurgeMode::Permanent => {
-                Ok(self.purge_permanent_bottom_up(&final_path, expected_volume, cancel))
-            }
+            PurgeMode::Permanent => Ok(Self::purge_permanent_bottom_up(
+                &final_path,
+                expected_volume,
+                &effective_deny,
+                cancel,
+            )),
         }
     }
 
     fn purge_permanent_bottom_up(
-        &self,
         approved_root: &VerbatimPath,
         expected_volume: VolumeIdentity,
+        deny_list: &SystemDenyList,
         cancel: &CancellationToken,
     ) -> PurgeOutcome {
         let mut outcome = PurgeOutcome {
@@ -173,19 +335,15 @@ impl Win32PurgeBackend {
 
         // Iterative post-order traversal: `(dir_path, expanded)`.
         let mut stack: Vec<(VerbatimPath, bool)> = vec![(approved_root.clone(), false)];
+        let mut dirs_with_skips: HashSet<VerbatimPath> = HashSet::new();
         while let Some((cur_dir, expanded)) = stack.pop() {
             if cancel.is_cancelled() {
                 outcome.cancelled = true;
                 return outcome;
             }
             if expanded {
-                match delete_pinned_entry(
-                    &cur_dir,
-                    true,
-                    expected_volume,
-                    approved_root,
-                    &self.deny_list,
-                ) {
+                match delete_pinned_entry(&cur_dir, true, expected_volume, approved_root, deny_list)
+                {
                     Ok(DeleteStatus::Deleted) => {
                         outcome.dirs_deleted = outcome.dirs_deleted.saturating_add(1);
                         if cur_dir.eq_ci(approved_root) {
@@ -197,9 +355,15 @@ impl Win32PurgeBackend {
                             outcome.deleted = true;
                         }
                     }
-                    Ok(DeleteStatus::NotEmpty) => {}
+                    Ok(DeleteStatus::NotEmpty) => {
+                        if !dirs_with_skips.contains(&cur_dir) {
+                            *outcome.skipped.entry(SkipReason::Locked).or_insert(0) += 1;
+                            mark_ancestors_skipped(&cur_dir, approved_root, &mut dirs_with_skips);
+                        }
+                    }
                     Err(reason) => {
                         *outcome.skipped.entry(reason).or_insert(0) += 1;
+                        mark_ancestors_skipped(&cur_dir, approved_root, &mut dirs_with_skips);
                     }
                 }
             } else {
@@ -210,12 +374,19 @@ impl Win32PurgeBackend {
                         &cur_dir,
                         approved_root,
                         expected_volume,
-                        &self.deny_list,
+                        deny_list,
                         true,
                     ) {
                         Ok(verified) => verified,
                         Err(Some(reason)) => {
                             *outcome.skipped.entry(reason).or_insert(0) += 1;
+                            if let Some(parent) = cur_dir.parent() {
+                                mark_ancestors_skipped(
+                                    &parent,
+                                    approved_root,
+                                    &mut dirs_with_skips,
+                                );
+                            }
                             continue;
                         }
                         Err(None) => continue,
@@ -226,6 +397,9 @@ impl Win32PurgeBackend {
                     Err(code) => {
                         if let Some(reason) = win32_fs::map_win32_code_to_skip(code) {
                             *outcome.skipped.entry(reason).or_insert(0) += 1;
+                            mark_ancestors_skipped(&scan_dir, approved_root, &mut dirs_with_skips);
+                        } else if scan_dir.eq_ci(approved_root) {
+                            outcome.deleted = true;
                         }
                         continue;
                     }
@@ -240,15 +414,17 @@ impl Win32PurgeBackend {
                     let Ok(child_path) = scan_dir.join_segment(&entry.name) else {
                         continue;
                     };
-                    if self.deny_list.is_denied(&child_path) {
+                    if deny_list.is_denied(&child_path) {
                         *outcome
                             .skipped
                             .entry(SkipReason::DeniedSystemPath)
                             .or_insert(0) += 1;
+                        mark_ancestors_skipped(&scan_dir, approved_root, &mut dirs_with_skips);
                         continue;
                     }
-                    if self.deny_list.is_self_excluded(&child_path) {
+                    if deny_list.is_self_excluded(&child_path) {
                         *outcome.skipped.entry(SkipReason::SelfExcluded).or_insert(0) += 1;
+                        mark_ancestors_skipped(&scan_dir, approved_root, &mut dirs_with_skips);
                         continue;
                     }
                     if win32_fs::is_cloud_placeholder(entry.attributes)
@@ -259,6 +435,7 @@ impl Win32PurgeBackend {
                             .skipped
                             .entry(SkipReason::CloudPlaceholder)
                             .or_insert(0) += 1;
+                        mark_ancestors_skipped(&scan_dir, approved_root, &mut dirs_with_skips);
                         continue;
                     }
                     if win32_fs::is_dir(entry.attributes) {
@@ -269,14 +446,27 @@ impl Win32PurgeBackend {
                                 true,
                                 expected_volume,
                                 approved_root,
-                                &self.deny_list,
+                                deny_list,
                             ) {
                                 Ok(DeleteStatus::Deleted) => {
                                     outcome.dirs_deleted = outcome.dirs_deleted.saturating_add(1);
                                 }
-                                Ok(DeleteStatus::AlreadyGone | DeleteStatus::NotEmpty) => {}
+                                Ok(DeleteStatus::AlreadyGone) => {}
+                                Ok(DeleteStatus::NotEmpty) => {
+                                    *outcome.skipped.entry(SkipReason::Locked).or_insert(0) += 1;
+                                    mark_ancestors_skipped(
+                                        &scan_dir,
+                                        approved_root,
+                                        &mut dirs_with_skips,
+                                    );
+                                }
                                 Err(reason) => {
                                     *outcome.skipped.entry(reason).or_insert(0) += 1;
+                                    mark_ancestors_skipped(
+                                        &scan_dir,
+                                        approved_root,
+                                        &mut dirs_with_skips,
+                                    );
                                 }
                             }
                         } else {
@@ -288,7 +478,7 @@ impl Win32PurgeBackend {
                             false,
                             expected_volume,
                             approved_root,
-                            &self.deny_list,
+                            deny_list,
                         ) {
                             Ok(DeleteStatus::Deleted) => {
                                 outcome.files_deleted = outcome.files_deleted.saturating_add(1);
@@ -296,6 +486,11 @@ impl Win32PurgeBackend {
                             Ok(DeleteStatus::AlreadyGone | DeleteStatus::NotEmpty) => {}
                             Err(reason) => {
                                 *outcome.skipped.entry(reason).or_insert(0) += 1;
+                                mark_ancestors_skipped(
+                                    &scan_dir,
+                                    approved_root,
+                                    &mut dirs_with_skips,
+                                );
                             }
                         }
                     }
@@ -304,6 +499,26 @@ impl Win32PurgeBackend {
         }
 
         outcome
+    }
+}
+
+fn mark_ancestors_skipped(
+    dir: &VerbatimPath,
+    approved_root: &VerbatimPath,
+    dirs_with_skips: &mut HashSet<VerbatimPath>,
+) {
+    let mut cur = dir.clone();
+    loop {
+        if !dirs_with_skips.insert(cur.clone()) {
+            break;
+        }
+        if cur.eq_ci(approved_root) {
+            break;
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
     }
 }
 
@@ -431,7 +646,10 @@ fn purge_via_recycle_bin(path: &VerbatimPath) -> Result<(), PurgeError> {
     };
 
     res.map_err(|hr| PurgeError::TrashUnavailable(format!("IFileOperation failed: {hr:?}")))?;
-    if path.as_path().exists() {
+    if !matches!(
+        std::fs::symlink_metadata(path.as_path()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
         return Err(PurgeError::TrashUnavailable(
             "directory still exists after Recycle Bin operation".to_owned(),
         ));
@@ -458,9 +676,14 @@ fn run_file_operation_trash(wide_dos_null: &[u16]) -> Result<(), windows::core::
         unsafe { SHCreateItemFromParsingName(PCWSTR(wide_dos_null.as_ptr()), None) }
             .map_err(|e| e.code())?;
 
+    let deleted_without_recycle = Arc::new(AtomicBool::new(false));
+    let sink: IFileOperationProgressSink = recycle_sink::RecycleOnlyProgressSink {
+        deleted_without_recycle: Arc::clone(&deleted_without_recycle),
+    }
+    .into();
     #[allow(unsafe_code)]
-    // SAFETY: Valid `op` and `item` COM objects on this STA thread.
-    unsafe { op.DeleteItem(&item, None) }.map_err(|e| e.code())?;
+    // SAFETY: Valid `op`, `item`, and `sink` COM objects on this STA thread.
+    unsafe { op.DeleteItem(&item, &sink) }.map_err(|e| e.code())?;
 
     #[allow(unsafe_code)]
     // SAFETY: Executes the queued Recycle Bin operation synchronously without UI.
@@ -469,7 +692,7 @@ fn run_file_operation_trash(wide_dos_null: &[u16]) -> Result<(), windows::core::
     #[allow(unsafe_code)]
     // SAFETY: Queries whether Shell aborted the operation.
     let aborted = unsafe { op.GetAnyOperationsAborted() }.map_err(|e| e.code())?;
-    if aborted.as_bool() {
+    if aborted.as_bool() || deleted_without_recycle.load(Ordering::Acquire) {
         return Err(E_ABORT);
     }
     Ok(())

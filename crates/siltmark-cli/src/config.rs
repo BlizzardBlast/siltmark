@@ -2,7 +2,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Read};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -18,6 +18,7 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
 const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
 const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UserConfig {
@@ -213,51 +214,72 @@ pub fn load_config(explicit_path: Option<&Path>) -> Result<UserConfig, ConfigErr
         },
     };
 
-    if is_unsafe_config_path(&path) {
+    load_config_from_path(&path, required)
+}
+
+fn load_config_from_path(path: &Path, required: bool) -> Result<UserConfig, ConfigError> {
+    if is_unsafe_config_path(path) {
+        if !required {
+            // Domain Folder Redirection can put `%APPDATA%` on a UNC share; skip silently when
+            // `--config` was not explicitly supplied so normal CLI commands still work.
+            return Ok(UserConfig::default());
+        }
         return Err(ConfigError::UnsafeFile(
-            path,
+            path.to_path_buf(),
             "UNC and device namespace paths are not allowed",
         ));
     }
 
-    let meta = match fs::symlink_metadata(&path) {
+    let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(err) if err.kind() == io::ErrorKind::NotFound && !required => {
             return Ok(UserConfig::default());
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Err(ConfigError::NotFound(path));
+            return Err(ConfigError::NotFound(path.to_path_buf()));
         }
-        Err(source) => return Err(ConfigError::Read { path, source }),
+        Err(source) => {
+            return Err(ConfigError::Read {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
     };
 
-    validate_config_metadata(&path, &meta)?;
+    validate_config_metadata(path, &meta)?;
 
-    let file = fs::File::open(&path).map_err(|source| ConfigError::Read {
-        path: path.clone(),
-        source,
-    })?;
+    // Open without following reparse points so a swap between `symlink_metadata` and `open`
+    // cannot bypass `validate_config_metadata`.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|source| ConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
     let opened_meta = file.metadata().map_err(|source| ConfigError::Read {
-        path: path.clone(),
+        path: path.to_path_buf(),
         source,
     })?;
-    validate_config_metadata(&path, &opened_meta)?;
+    validate_config_metadata(path, &opened_meta)?;
 
     let mut buf = Vec::new();
     file.take(MAX_CONFIG_BYTES.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|source| ConfigError::Read {
-            path: path.clone(),
+            path: path.to_path_buf(),
             source,
         })?;
     let actual_len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
     if actual_len > MAX_CONFIG_BYTES {
         return Err(ConfigError::TooLarge {
-            path,
+            path: path.to_path_buf(),
             size: actual_len,
             max: MAX_CONFIG_BYTES,
         });
     }
+    let path = path.to_path_buf();
     let raw_text = String::from_utf8(buf).map_err(|err| ConfigError::Parse {
         path: path.clone(),
         message: format!("invalid UTF-8: {err}"),
@@ -485,6 +507,11 @@ extra_deny_paths = ['C:\Important\Keep']
         assert!(!is_unsafe_config_path(Path::new(
             r"\\?\C:\Users\dev\config.toml"
         )));
+        // Default (non-required) UNC %APPDATA% degrades to defaults instead of breaking CLI.
+        assert_eq!(
+            load_config_from_path(Path::new(r"\\server\share\config.toml"), false).unwrap(),
+            UserConfig::default()
+        );
     }
 
     #[test]

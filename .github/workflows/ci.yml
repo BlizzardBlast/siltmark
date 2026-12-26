@@ -45,12 +45,18 @@ jobs:
         shell: pwsh
         run: |
           $tree = cargo tree --locked | Out-String
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo tree --locked failed with exit code $LASTEXITCODE"
+          }
           foreach ($banned in @("windows-sys", "jwalk", "crossbeam", "tokio", "ctrlc", "tempfile")) {
             if ($tree -match "(?m)\b$([regex]::Escape($banned)) v") {
               throw "Forbidden dependency detected in cargo tree: $banned"
             }
           }
           $dups = cargo tree -d --locked | Out-String
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo tree -d --locked failed with exit code $LASTEXITCODE"
+          }
           $winGroups = [regex]::Matches($dups, "(?m)^(windows(?:-[a-z0-9_-]+)?) v") |
             ForEach-Object { $_.Groups[1].Value } |
             Group-Object |

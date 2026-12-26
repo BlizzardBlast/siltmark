@@ -599,33 +599,56 @@ pub fn render_purge_table(
     Ok(())
 }
 
+/// Format a skip-reason counter map as `"reason=count, ..."` (empty string when empty).
+pub fn format_skipped_summary(skipped: &BTreeMap<SkipReason, u64>) -> String {
+    skipped
+        .iter()
+        .map(|(k, v)| format!("{}={v}", k.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn write_skipped_line(
     skipped: &BTreeMap<SkipReason, u64>,
     out: &mut impl Write,
 ) -> std::io::Result<()> {
     if !skipped.is_empty() {
-        let summary: Vec<String> = skipped
-            .iter()
-            .map(|(k, v)| format!("{}={v}", k.as_str()))
-            .collect();
-        writeln!(out, "Skipped: {}", summary.join(", "))?;
+        writeln!(out, "Skipped: {}", format_skipped_summary(skipped))?;
     }
     Ok(())
 }
 
 #[allow(clippy::cast_precision_loss)]
 pub fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1_024.0;
-    const MIB: f64 = KIB * 1_024.0;
-    const GIB: f64 = MIB * 1_024.0;
-    let b = bytes as f64;
-    if b >= GIB {
-        format!("{:.1} GiB", b / GIB)
-    } else if b >= MIB {
-        format!("{:.1} MiB", b / MIB)
-    } else if b >= KIB {
-        format!("{:.1} KiB", b / KIB)
-    } else {
-        format!("{bytes} B")
+    const UNITS: [&str; 6] = ["KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+    if bytes < 1_024 {
+        return format!("{bytes} B");
+    }
+    let mut val = bytes as f64 / 1_024.0;
+    let mut unit_idx = 0usize;
+    while unit_idx + 1 < UNITS.len() && (val * 10.0).round() >= 10_240.0 {
+        val /= 1_024.0;
+        unit_idx += 1;
+    }
+    let unit = UNITS.get(unit_idx).copied().unwrap_or("EiB");
+    format!("{val:.1} {unit}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_bytes_supports_tib_within_ten_chars() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1_023), "1023 B");
+        assert_eq!(format_bytes(1_048_575), "1.0 MiB");
+        assert_eq!(format_bytes(1_073_741_823), "1.0 GiB");
+        assert_eq!(format_bytes(1_099_511_627_775), "1.0 TiB");
+        assert_eq!(format_bytes(10 * 1_024_u64.pow(4)), "10.0 TiB");
+        assert_eq!(format_bytes(1_024_u64.pow(5)), "1.0 PiB");
+        assert_eq!(format_bytes(u64::MAX), "16.0 EiB");
+        assert!(format_bytes(u64::MAX).len() <= 10);
+        assert!(format_bytes(99 * 1_024_u64.pow(4)).len() <= 10);
     }
 }

@@ -58,12 +58,13 @@ fn elevated_mft_matches_walkdir_scanner_and_usn_activity() {
     write_file(&external.join("Cargo.toml"), b"[package]\nname=\"e\"\n");
     write_file(&external.join("target/debug/e.exe"), &vec![3u8; 8192]);
     let junc = r.join("rust").join("junc");
-    let _ = Command::new("cmd")
+    let status = Command::new("cmd")
         .args(["/C", "mklink", "/J"])
         .arg(&junc)
         .arg(&external)
         .status()
         .unwrap();
+    assert!(status.success(), "mklink /J failed with status: {status:?}");
 
     let req = ScanRequest {
         roots: vec![r.join("rust"), r.join("node")],
@@ -99,7 +100,24 @@ fn elevated_mft_matches_walkdir_scanner_and_usn_activity() {
         )
         .unwrap();
 
+    assert_eq!(walk.artifacts.len(), 2);
     assert_eq!(walk.artifacts.len(), mft.artifacts.len());
+    assert!(
+        walk.skipped
+            .get(&siltmark_core::SkipReason::ReparsePoint)
+            .copied()
+            .unwrap_or(0)
+            >= 1,
+        "expected WalkDirScanner to skip junction as ReparsePoint"
+    );
+    assert!(
+        mft.skipped
+            .get(&siltmark_core::SkipReason::ReparsePoint)
+            .copied()
+            .unwrap_or(0)
+            >= 1,
+        "expected MftVolumeScanner to skip junction as ReparsePoint"
+    );
     for (w, m) in walk.artifacts.iter().zip(mft.artifacts.iter()) {
         assert_eq!(w.path, m.path);
         assert_eq!(w.ecosystem, m.ecosystem);

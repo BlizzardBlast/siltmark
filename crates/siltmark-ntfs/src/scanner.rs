@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::SystemTime;
 
 use rayon::scope;
 use siltmark_core::{
-    ActivityReader, ActivityRecord, ActivitySource, ArtifactGroup, ArtifactMatch,
+    ActivityMap, ActivityReader, ActivityRecord, ActivitySource, ArtifactGroup, ArtifactMatch,
     CancellationToken, CanonicalRootInfo, DetectorRegistry, DirContext, DormancyScorer,
     FileIdentity, GlobalSizeAggregator, HardlinkLedger, ProgressEvent, ProgressSink, ScanError,
     ScanRequest, ScanSnapshot, SharedFileEntry, SizeMetrics, SkipReason, SystemDenyList,
@@ -12,6 +13,111 @@ use siltmark_core::{
 };
 
 use crate::win32;
+
+/// Canonicalize, resolve folder-mount `INV-02` deny roots, validate NTFS (when required), and
+/// collapse overlapping roots for both `WalkDirScanner` and `MftVolumeScanner`.
+pub(crate) fn canonicalize_and_validate_roots(
+    roots: &[PathBuf],
+    deny_list: &SystemDenyList,
+    require_ntfs: bool,
+) -> Result<(Vec<CanonicalRootInfo>, SystemDenyList), ScanError> {
+    let mut canonical_inputs = Vec::with_capacity(roots.len());
+    let mut extra_mounts = Vec::new();
+    for raw_root in roots {
+        let info = win32::canonicalize_dir_root(raw_root)?;
+        if let Some(mount) = win32::resolve_volume_mount_root(&info.path)
+            && !mount.is_volume_root()
+        {
+            extra_mounts.push(mount);
+        }
+        canonical_inputs.push((raw_root, info));
+    }
+    let effective_deny = deny_list.clone().with_volume_mount_roots(extra_mounts);
+
+    let mut raw_roots = Vec::with_capacity(canonical_inputs.len());
+    for (raw_root, info) in canonical_inputs {
+        if effective_deny.is_denied(&info.path) {
+            return Err(ScanError::DeniedRoot {
+                path: raw_root.clone(),
+            });
+        }
+        if require_ntfs && !info.filesystem.eq_ignore_ascii_case("NTFS") {
+            return Err(ScanError::Unsupported(
+                "MFT scanning requires an NTFS volume",
+            ));
+        }
+        raw_roots.push(info);
+    }
+
+    Ok((collapse_overlapping_roots(raw_roots), effective_deny))
+}
+
+/// Shared ecosystem/size/age filtering, `ArtifactMtime` fallback, dormancy scoring, global
+/// hardlink folding (`INV-08`), skip merging, and deterministic sorting across both scanners.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_artifacts<'a>(
+    request: &ScanRequest,
+    matches: Vec<ArtifactMatch>,
+    activity_map: &ActivityMap,
+    mut fallback_mtime: impl FnMut(usize, &ArtifactMatch) -> Option<SystemTime>,
+    mut shared_files: impl FnMut(usize, &ArtifactMatch) -> &'a [SharedFileEntry],
+    skipped: &mut BTreeMap<SkipReason, u64>,
+    aggregator: &mut GlobalSizeAggregator,
+    cancel: &CancellationToken,
+) -> (Vec<ArtifactMatch>, Vec<ArtifactGroup>) {
+    let scorer = DormancyScorer::default();
+    let now = SystemTime::now();
+    let mut artifacts = Vec::new();
+
+    for (idx, mut artifact) in matches.into_iter().enumerate() {
+        if !request.matches_ecosystem(artifact.ecosystem) {
+            continue;
+        }
+        if artifact.sizes.allocated_bytes < request.min_size_bytes {
+            continue;
+        }
+
+        let record = activity_map
+            .get(&artifact.project_root)
+            .copied()
+            .filter(|r| r.last_active.is_some())
+            .or_else(|| {
+                if cancel.is_cancelled() {
+                    return None;
+                }
+                fallback_mtime(idx, &artifact).map(|ts| ActivityRecord {
+                    last_active: Some(ts),
+                    source: ActivitySource::ArtifactMtime,
+                })
+            });
+        let (band, age_days, source) = scorer.score(now, record.as_ref());
+        artifact.dormancy_band = band;
+        artifact.age_days = age_days;
+        artifact.activity_source = source;
+
+        if let Some(min_age) = request.min_age_days {
+            match age_days {
+                Some(age) if age >= min_age => {}
+                _ => continue,
+            }
+        }
+
+        aggregator.fold_artifact(&artifact.sizes, shared_files(idx, &artifact));
+        for (reason, count) in &artifact.skipped {
+            *skipped.entry(*reason).or_insert(0) += *count;
+        }
+        artifacts.push(artifact);
+    }
+
+    artifacts.sort_by(|a, b| {
+        b.sizes
+            .allocated_bytes
+            .cmp(&a.sizes.allocated_bytes)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    let groups = ArtifactGroup::from_matches(&artifacts);
+    (artifacts, groups)
+}
 
 /// Unprivileged parallel directory scanner built on `rayon::scope` + Win32 `FindFirstFileExW`
 /// (`FindExInfoBasic`, `FIND_FIRST_EX_LARGE_FETCH`).
@@ -58,19 +164,8 @@ impl VolumeScanner for WalkDirScanner {
         cancel: &CancellationToken,
         progress: &dyn ProgressSink,
     ) -> Result<ScanSnapshot, ScanError> {
-        let mut raw_roots = Vec::with_capacity(request.roots.len());
-        for raw_root in &request.roots {
-            let info = win32::canonicalize_dir_root(raw_root)?;
-            if deny_list.is_denied(&info.path) {
-                return Err(ScanError::DeniedRoot {
-                    path: raw_root.clone(),
-                });
-            }
-            raw_roots.push(info);
-        }
-
-        // Deduplicate and collapse overlapping CLI roots (shallowest wins).
-        let canonical_roots = collapse_overlapping_roots(raw_roots);
+        let (canonical_roots, effective_deny) =
+            canonicalize_and_validate_roots(&request.roots, deny_list, false)?;
 
         let state = Mutex::new(SharedScanState::default());
 
@@ -84,18 +179,32 @@ impl VolumeScanner for WalkDirScanner {
                 });
 
                 // Support passing an artifact directory directly (e.g. `siltmark scan ./target`).
-                if try_handle_direct_artifact_root(
-                    root_info, detectors, deny_list, cancel, progress, &state,
+                let cached_entries = match try_handle_direct_artifact_root(
+                    root_info,
+                    detectors,
+                    &effective_deny,
+                    cancel,
+                    progress,
+                    &state,
                 ) {
-                    continue;
-                }
+                    DirectRootOutcome::Handled => continue,
+                    DirectRootOutcome::Walk(entries) => entries,
+                };
 
                 let root_path = root_info.path.clone();
                 let volume = root_info.volume;
                 let state_ref = &state;
+                let deny_ref = &effective_deny;
                 s.spawn(move |sc| {
                     walk_dir(
-                        sc, &root_path, None, volume, detectors, deny_list, cancel, progress,
+                        sc,
+                        &root_path,
+                        cached_entries,
+                        volume,
+                        detectors,
+                        deny_ref,
+                        cancel,
+                        progress,
                         state_ref,
                     );
                 });
@@ -112,71 +221,25 @@ impl VolumeScanner for WalkDirScanner {
         unique_projects.sort();
         unique_projects.dedup();
 
-        let activity_map = activity_reader.read_activity(&unique_projects, deny_list, cancel);
-        let scorer = DormancyScorer::default();
-        let now = SystemTime::now();
-
-        let mut artifacts = Vec::new();
+        let activity_map = activity_reader.read_activity(&unique_projects, &effective_deny, cancel);
         let mut aggregator = GlobalSizeAggregator::new();
         let mut skipped = final_state.skipped;
-
-        for mut artifact in rolled {
-            if !request.matches_ecosystem(artifact.ecosystem) {
-                continue;
-            }
-            if artifact.sizes.allocated_bytes < request.min_size_bytes {
-                continue;
-            }
-
-            let record = activity_map
-                .get(&artifact.project_root)
-                .copied()
-                .filter(|r| r.last_active.is_some())
-                .or_else(|| {
-                    final_state
-                        .artifact_mtimes
-                        .get(&artifact.path)
-                        .copied()
-                        .map(|ts| ActivityRecord {
-                            last_active: Some(ts),
-                            source: ActivitySource::ArtifactMtime,
-                        })
-                });
-            let (band, age_days, source) = scorer.score(now, record.as_ref());
-            artifact.dormancy_band = band;
-            artifact.age_days = age_days;
-            artifact.activity_source = source;
-
-            if let Some(min_age) = request.min_age_days {
-                match age_days {
-                    Some(age) if age >= min_age => {}
-                    _ => continue,
-                }
-            }
-
-            // Cross-artifact hardlink deduplication (`INV-08`).
-            let shared_list = final_state
-                .shared_files_by_artifact
-                .get(&artifact.path)
-                .map_or(&[][..], Vec::as_slice);
-            aggregator.fold_artifact(&artifact.sizes, shared_list);
-
-            for (reason, count) in &artifact.skipped {
-                *skipped.entry(*reason).or_insert(0) += *count;
-            }
-            artifacts.push(artifact);
-        }
-
+        let (artifacts, groups) = finalize_artifacts(
+            request,
+            rolled,
+            &activity_map,
+            |_, art| final_state.artifact_mtimes.get(&art.path).copied(),
+            |_, art| {
+                final_state
+                    .shared_files_by_artifact
+                    .get(&art.path)
+                    .map_or(&[][..], Vec::as_slice)
+            },
+            &mut skipped,
+            &mut aggregator,
+            cancel,
+        );
         let total_sizes = aggregator.into_total();
-
-        artifacts.sort_by(|a, b| {
-            b.sizes
-                .allocated_bytes
-                .cmp(&a.sizes.allocated_bytes)
-                .then_with(|| a.path.cmp(&b.path))
-        });
-
-        let groups = ArtifactGroup::from_matches(&artifacts);
 
         Ok(ScanSnapshot {
             roots: canonical_roots.into_iter().map(|r| r.path).collect(),
@@ -190,6 +253,65 @@ impl VolumeScanner for WalkDirScanner {
     }
 }
 
+enum DirectRootOutcome {
+    Handled,
+    Walk(Option<Vec<win32::Win32DirEntry>>),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_matched_artifact(
+    artifact_path: VerbatimPath,
+    project_root: VerbatimPath,
+    detector_id: &'static str,
+    ecosystem: siltmark_core::Ecosystem,
+    child_entries: Vec<win32::Win32DirEntry>,
+    expected_volume: VolumeIdentity,
+    deny_list: &SystemDenyList,
+    cancel: &CancellationToken,
+    progress: &dyn ProgressSink,
+    state: &Mutex<SharedScanState>,
+) -> bool {
+    let self_excluded = deny_list.is_self_excluded(&artifact_path);
+    let (sizes, shared_files, art_skipped, max_mtime) = measure_artifact_subtree(
+        &artifact_path,
+        child_entries,
+        expected_volume,
+        deny_list,
+        cancel,
+    );
+    if cancel.is_cancelled() {
+        return false;
+    }
+    let artifact = ArtifactMatch {
+        detector_id,
+        ecosystem,
+        path: artifact_path.clone(),
+        project_root,
+        sizes,
+        dormancy_band: siltmark_core::DormancyBand::Unknown,
+        age_days: None,
+        activity_source: ActivitySource::Unknown,
+        self_excluded,
+        skipped: art_skipped,
+    };
+    progress.emit(ProgressEvent::ArtifactFound {
+        path: artifact_path.clone(),
+        ecosystem,
+    });
+    let mut st = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(ts) = max_mtime {
+        st.artifact_mtimes.insert(artifact_path.clone(), ts);
+    }
+    if !shared_files.is_empty() {
+        st.shared_files_by_artifact
+            .insert(artifact_path, shared_files);
+    }
+    st.matches.push(artifact);
+    true
+}
+
 fn try_handle_direct_artifact_root(
     root_info: &CanonicalRootInfo,
     detectors: &DetectorRegistry,
@@ -197,24 +319,24 @@ fn try_handle_direct_artifact_root(
     cancel: &CancellationToken,
     progress: &dyn ProgressSink,
     state: &Mutex<SharedScanState>,
-) -> bool {
+) -> DirectRootOutcome {
     let Some(parent) = root_info.path.parent() else {
-        return false;
+        return DirectRootOutcome::Walk(None);
     };
     let Some(root_name_os) = root_info.path.file_name() else {
-        return false;
+        return DirectRootOutcome::Walk(None);
     };
     let root_name = root_name_os.to_string_lossy();
     if deny_list.is_forbidden_artifact_root(&root_info.path)
         || !detectors.could_match_dir_name(&root_name)
     {
-        return false;
+        return DirectRootOutcome::Walk(None);
     }
     let Ok(parent_entries) = win32::read_dir_entries(&parent) else {
-        return false;
+        return DirectRootOutcome::Walk(None);
     };
     let Ok(child_entries) = win32::read_dir_entries(&root_info.path) else {
-        return false;
+        return DirectRootOutcome::Walk(None);
     };
     let sibling_names: Vec<String> = parent_entries
         .iter()
@@ -230,45 +352,22 @@ fn try_handle_direct_artifact_root(
         child_names: &child_names,
     };
     let Some(hit) = detectors.detect(&ctx) else {
-        return false;
+        return DirectRootOutcome::Walk(Some(child_entries));
     };
 
-    let self_excluded = deny_list.is_self_excluded(&root_info.path);
-    let (sizes, shared_files, art_skipped, max_mtime) = measure_artifact_subtree(
-        &root_info.path,
+    record_matched_artifact(
+        root_info.path.clone(),
+        parent,
+        hit.detector_id,
+        hit.ecosystem,
         child_entries,
         root_info.volume,
         deny_list,
         cancel,
+        progress,
+        state,
     );
-    let artifact = ArtifactMatch {
-        detector_id: hit.detector_id,
-        ecosystem: hit.ecosystem,
-        path: root_info.path.clone(),
-        project_root: parent,
-        sizes,
-        dormancy_band: siltmark_core::DormancyBand::Unknown,
-        age_days: None,
-        activity_source: ActivitySource::Unknown,
-        self_excluded,
-        skipped: art_skipped,
-    };
-    progress.emit(ProgressEvent::ArtifactFound {
-        path: root_info.path.clone(),
-        ecosystem: hit.ecosystem,
-    });
-    let mut st = state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(ts) = max_mtime {
-        st.artifact_mtimes.insert(root_info.path.clone(), ts);
-    }
-    if !shared_files.is_empty() {
-        st.shared_files_by_artifact
-            .insert(root_info.path.clone(), shared_files);
-    }
-    st.matches.push(artifact);
-    true
+    DirectRootOutcome::Handled
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -373,40 +472,20 @@ fn walk_dir<'scope>(
             if let Some(hit) = detectors.detect(&ctx)
                 && !deny_list.is_forbidden_artifact_root(&child_path)
             {
-                let self_excluded = deny_list.is_self_excluded(&child_path);
-                let (sizes, shared_files, art_skipped, max_mtime) = measure_artifact_subtree(
-                    &child_path,
+                if !record_matched_artifact(
+                    child_path,
+                    dir.clone(),
+                    hit.detector_id,
+                    hit.ecosystem,
                     child_entries,
                     expected_volume,
                     deny_list,
                     cancel,
-                );
-                let artifact = ArtifactMatch {
-                    detector_id: hit.detector_id,
-                    ecosystem: hit.ecosystem,
-                    path: child_path.clone(),
-                    project_root: dir.clone(),
-                    sizes,
-                    dormancy_band: siltmark_core::DormancyBand::Unknown,
-                    age_days: None,
-                    activity_source: ActivitySource::Unknown,
-                    self_excluded,
-                    skipped: art_skipped,
-                };
-                progress.emit(ProgressEvent::ArtifactFound {
-                    path: child_path.clone(),
-                    ecosystem: hit.ecosystem,
-                });
-                let mut st = state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if let Some(ts) = max_mtime {
-                    st.artifact_mtimes.insert(child_path.clone(), ts);
+                    progress,
+                    state,
+                ) {
+                    return;
                 }
-                if !shared_files.is_empty() {
-                    st.shared_files_by_artifact.insert(child_path, shared_files);
-                }
-                st.matches.push(artifact);
                 continue; // Outer-wins: do not recurse detectors inside matched artifact
             }
 
@@ -524,7 +603,7 @@ fn measure_artifact_subtree(
             };
             match win32::inspect_file_pinned(&file_path, expected_volume, artifact_root, deny_list)
             {
-                Ok(stats) => {
+                Ok(Some(stats)) => {
                     let identity = FileIdentity {
                         volume: stats.volume,
                         file_id: stats.file_id,
@@ -547,6 +626,7 @@ fn measure_artifact_subtree(
                         }
                     }
                 }
+                Ok(None) => {}
                 Err(reason) => {
                     *skipped.entry(reason).or_insert(0) += 1;
                 }

@@ -58,7 +58,7 @@ flowchart TD
   - `debug = "line-tables-only"`, dependency `debug = false` and `opt-level = 1`
   - `siltmark-core` depends only on `thiserror` (JSON DTOs live in `siltmark-cli`)
   - `clap` uses `default-features = false` with only required features
-  - `criterion` and `ratatui` are deferred to Phases 5 and 4 respectively
+  - `ratatui` uses `default-features = false` (`crossterm_0_29`); benchmarks use a std-only example (`bench_siltmark.rs`) with no `criterion` dependency
 
 ---
 
@@ -82,7 +82,7 @@ For each matched artifact's `project_root`:
   - Pass A parses `$STANDARD_INFORMATION` / `$REPARSE_POINT` attributes only for directories and deduplicates marker names per parent reference.
   - Pass B preserves per-link counts inside the same artifact (`file_count` / `hardlinked_file_count`) in parity with `WalkDirScanner`, while `HardlinkLedger` and `GlobalSizeAggregator` deduplicate bytes (`INV-08`).
   - Always invokes the injected `ActivityReader` and layers live USN journal results on top (`max(UsnJournal, injected)`).
-  - **WOF vs non-WOF allocation sizing note:** `ntfs-reader 0.6` exposes WOF `WofCompressedData` named `$DATA` stream sizes directly, so WOF-compressed files report their compressed allocation accurately. Because `ntfs-reader` keeps `nonresident_header` crate-private, non-WOF NTFS-compressed or sparse files fall back to cluster-rounded stream `data_size` when scanned via raw `$MFT` (unlike `WalkDirScanner`, which queries `FileCompressionInfo`).
+  - **WOF vs non-WOF allocation sizing note:** `ntfs-reader 0.6` exposes WOF `WofCompressedData` named `$DATA` stream sizes directly, so WOF-compressed files report their compressed allocation accurately, and non-WOF sparse files are measured accurately via `StreamReader::extents()` (`ExtentLocation::Volume`). Because `ntfs-reader` keeps `nonresident_header` crate-private, only non-WOF NTFS-compressed (LZNT1) files fall back to cluster-rounded stream `data_size` when scanned via raw `$MFT` (unlike `WalkDirScanner`, which queries `FileCompressionInfo`).
 - **`UsnActivityReader`:**
   - Filters USN Change Journal records to developer content/lifecycle reasons only:
     - `USN_REASON_DATA_OVERWRITE`
@@ -98,7 +98,7 @@ For each matched artifact's `project_root`:
 ## 5. Pure Action Planning
 
 `ActionPlanner::plan(&ScanSnapshot, &PlanPolicy) -> ActionPlan` lives in `siltmark-core` with zero I/O side effects:
-- Excludes `self_excluded` artifacts from `compact` and `purge`.
+- Excludes `self_excluded` artifacts from `compact`, `decompress`, and `purge`.
 - Excludes `Unknown` dormancy artifacts whenever `min_age_days` is specified (unless explicitly opted in).
 - Dry-run outputs are generated purely from `ActionPlan` without instantiating any mutating backend.
 
