@@ -7,7 +7,7 @@
 ```text
 siltmark/
 ├── Cargo.toml                  # Workspace root, strict lints, lean profiles
-├── rust-toolchain.toml         # Stable x86_64-pc-windows-msvc
+├── rust-toolchain.toml         # Stable Rust toolchain (x64 & ARM64 hosts)
 ├── clippy.toml                 # Test-only allowances for unwrap/expect/indexing
 ├── docs/                       # Phase 0 specifications & ADRs
 └── crates/
@@ -57,7 +57,8 @@ flowchart TD
 - **Lean `target/` Hygiene:**
   - `debug = "line-tables-only"`, dependency `debug = false` and `opt-level = 1`
   - `siltmark-core` depends only on `thiserror` (JSON DTOs live in `siltmark-cli`)
-  - `clap` uses `default-features = false` with only required features
+  - `clap` uses `default-features = false` with only required features; `clap_complete` generates static shell completion scripts without runtime config I/O
+  - `winresource` (`default-features = false`) embeds Windows PE `VERSIONINFO` metadata only into the `siltmark` binary via `crates/siltmark-cli/build.rs` (`compile_for("siltmark")`)
   - `ratatui` uses `default-features = false` (`crossterm_0_29`); benchmarks use a std-only example (`bench_siltmark.rs`) with no `criterion` dependency
 
 ---
@@ -110,3 +111,4 @@ For each matched artifact's `project_root`:
 - **Phase 3 (`v0.3`, Implemented):** `siltmark-wof` handle-pinned `FSCTL_*_EXTERNAL_BACKING`, RAII read-only guard (`-1` timestamps), `IFileOperation` Recycle Bin (`>= MAX_PATH` refusal, no silent permanent fallback) + bottom-up handle-pinned permanent deleter, CLI `compact`, `decompress`, `purge`, `inspect`, and L3 WOF/purge/CLI tests.
 - **Phase 4 (`v0.4`, Implemented):** `ratatui` + `crossterm` interactive TUI (`siltmark ui`), strict user config loader (`%APPDATA%\siltmark\config.toml` / `--config`, `INV-13`), and `docs/CLI_REFERENCE.md`.
 - **Phase 5 (`v1.0`, Implemented):** L3 soak/chaos suites (`soak_chaos.rs`, `soak_scanner.rs`), reproducible benchmark example (`bench_siltmark.rs`) + `docs/BENCHMARKS.md`, tag-triggered release packaging (`.github/workflows/release.yml`), `CHANGELOG.md`, and `README.md` polish.
+- **v1.1 (`v1.1.0`, Implemented):** Shell tab completions (`clap_complete` with `ValueEnum` `--algo` and path/scalar `ValueHint`s), Windows PE `VERSIONINFO` metadata (`crates/siltmark-cli/build.rs`), dual-arch `x64`/`arm64` release matrix with LF `SHA256SUMS.txt`, `[package.metadata.binstall]` and `[package.metadata.docs.rs]` metadata, Scoop/WinGet manifests + `WINGET_TOKEN`-gated `winget-releaser`, `SECURITY.md`, and `docs/assets/tui-preview.svg`.

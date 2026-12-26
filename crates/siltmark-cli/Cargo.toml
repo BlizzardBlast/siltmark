@@ -19,11 +19,24 @@ siltmark-core.workspace = true
 siltmark-ntfs.workspace = true
 siltmark-wof.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true
 
+[build-dependencies]
+winresource.workspace = true
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/siltmark-v{ version }-{ target }.zip"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "zip"
+
 [lints]
 workspace = true
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]

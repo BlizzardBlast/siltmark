@@ -1,7 +1,7 @@
 # Siltmark — Product Requirements Document (PRD)
 
-> **Status:** `v1.0` Implemented (Phases 1–5 Complete)
-> **Target Platform:** Windows 10/11 (`x86_64-pc-windows-msvc`) **only**. No macOS/Linux abstractions, CI targets, or cross-platform shims.
+> **Status:** `v1.1` Implemented (Phases 1–5 Complete)
+> **Target Platform:** Windows 10/11 (`x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`) **only**. No macOS/Linux abstractions, CI targets, or cross-platform shims.
 
 ---
 
@@ -49,6 +49,7 @@ siltmark [--config PATH] compact [PATH ...] [--mft] [--algo lzx|xpress16k|xpress
 siltmark [--config PATH] decompress [PATH ...] [--mft] [--min-size 50MB] [--min-age 7d] [--ecosystem rust,node] [--apply] [--dry-run] [--threads N] [--include-unknown-dormancy] [--json]
 siltmark [--config PATH] purge [PATH ...] [--mft] [--trash | --permanent] [--min-size 50MB] [--min-age 30d] [--ecosystem rust,node] [--apply] [--dry-run] [--include-unknown-dormancy] [--json]
 siltmark [--config PATH] ui [PATH ...] [--mft] [--min-size 50MB] [--min-age 7d] [--ecosystem rust,node] [--algo lzx|xpress16k|xpress8k|xpress4k] [--threads N]
+siltmark completions <powershell|bash|zsh|fish|elvish>
 ```
 
 ### CLI Behavioral Rules
