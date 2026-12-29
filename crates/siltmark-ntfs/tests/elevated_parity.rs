@@ -47,6 +47,25 @@ fn elevated_mft_matches_walkdir_scanner_and_usn_activity() {
 
     write_file(&r.join("rust/Cargo.toml"), b"[package]\nname=\"p\"\n");
     write_file(&r.join("rust/target/debug/p.exe"), &vec![1u8; 8192]);
+    let lznt_file = r.join("rust/target/debug/lznt1.bin");
+    write_file(&lznt_file, &vec![0u8; 128 * 1024]);
+    let lznt_compressed = match Command::new("compact")
+        .args(["/c", "/q"])
+        .arg(&lznt_file)
+        .status()
+    {
+        Ok(st) if st.success() => true,
+        Ok(st) => {
+            eprintln!("warning: compact /c returned {st:?}; continuing without LZNT1 check");
+            false
+        }
+        Err(err) => {
+            eprintln!(
+                "warning: failed to launch compact /c ({err}); continuing without LZNT1 check"
+            );
+            false
+        }
+    };
     write_file(&r.join("node/package.json"), b"{}");
     let shared = r.join("shared.bin");
     write_file(&shared, &vec![2u8; 16384]);
@@ -124,6 +143,13 @@ fn elevated_mft_matches_walkdir_scanner_and_usn_activity() {
         assert_eq!(w.sizes.file_count, m.sizes.file_count);
         assert_eq!(w.sizes.logical_bytes, m.sizes.logical_bytes);
         assert_eq!(w.sizes.hardlinked_file_count, m.sizes.hardlinked_file_count);
+        if lznt_compressed {
+            assert_eq!(
+                w.sizes.allocated_bytes, m.sizes.allocated_bytes,
+                "allocated_bytes mismatch for {}",
+                w.path
+            );
+        }
     }
     assert!(
         mft.artifacts

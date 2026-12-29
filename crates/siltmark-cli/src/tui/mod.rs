@@ -156,7 +156,11 @@ pub fn run_ui(args: &UiArgs, config: &UserConfig) -> ExitCode {
 
     let global_cancel = setup_cancel();
     let deny_list = build_deny_list(config);
-    let algo = args.algo.or(config.defaults.algo).unwrap_or_default();
+    let algo = args
+        .algo
+        .map(siltmark_core::CompressionAlgorithm::from)
+        .or(config.defaults.algo)
+        .unwrap_or_default();
     let min_size = args.min_size.or(config.defaults.min_size).unwrap_or(0);
     let min_age = args.min_age.or(config.defaults.min_age);
     let threads = args.threads.or(config.defaults.threads);

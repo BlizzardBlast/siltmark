@@ -8,15 +8,15 @@ mod tui;
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 use siltmark_core::{
     ActionKind, ActionPlanner, CancellationToken, CompactionError, CompactionOutcome,
-    DetectorRegistry, Ecosystem, NoopProgressSink, PathCanonicalizer, PlanPolicy, ProgressSink,
-    PurgeError, PurgeMode, PurgeOutcome, ScanError, ScanRequest, ScanSnapshot, SkipReason,
-    SystemDenyList, VolumeScanner,
+    CompressionAlgorithm, DetectorRegistry, Ecosystem, NoopProgressSink, PathCanonicalizer,
+    PlanPolicy, ProgressSink, PurgeError, PurgeMode, PurgeOutcome, ScanError, ScanRequest,
+    ScanSnapshot, SkipReason, SystemDenyList, VolumeScanner,
 };
 use siltmark_ntfs::{
     FsActivityReader, MftVolumeScanner, WalkDirScanner, Win32PathCanonicalizer,
@@ -24,12 +24,31 @@ use siltmark_ntfs::{
 };
 use siltmark_wof::{Win32PurgeBackend, WofCompactionBackend};
 
-use crate::cli::{Cli, Command, CompactArgs, DecompressArgs, InspectArgs, PurgeArgs, ScanArgs};
+use crate::cli::{
+    Cli, Command, CompactArgs, CompletionsArgs, DecompressArgs, InspectArgs, PurgeArgs, ScanArgs,
+};
 use crate::config::UserConfig;
 use crate::exit::{ExitContext, determine_exit_code};
 
+fn cli_command() -> clap::Command {
+    // Declare a hidden same-ID `config` arg on `completions` so clap skips propagating
+    // the visible global `--config` while still rejecting explicit `--config` with exit 2.
+    Cli::command().mut_subcommand("completions", |sub| {
+        sub.arg(
+            clap::Arg::new("config")
+                .long("config")
+                .value_name("PATH")
+                .value_parser(clap::value_parser!(PathBuf))
+                .hide(true),
+        )
+    })
+}
+
 fn main() -> ExitCode {
-    let cli = match Cli::try_parse() {
+    let cli = match cli_command()
+        .try_get_matches()
+        .and_then(|m| Cli::from_arg_matches(&m))
+    {
         Ok(c) => c,
         Err(err) => {
             let is_help_or_version = matches!(
@@ -48,7 +67,33 @@ fn main() -> ExitCode {
         }
     };
 
-    let config = match config::load_config(cli.config.as_deref()) {
+    match cli.command {
+        Command::Completions(args) => {
+            if cli.config.is_some() {
+                let _ = writeln!(
+                    io::stderr(),
+                    "error: --config cannot be used with 'completions'"
+                );
+                return determine_exit_code(ExitContext {
+                    invalid_args: true,
+                    ..ExitContext::default()
+                });
+            }
+            run_completions(&args)
+        }
+        Command::Scan(args) => with_config(cli.config.as_deref(), |cfg| run_scan(&args, cfg)),
+        Command::Inspect(args) => with_config(cli.config.as_deref(), |cfg| run_inspect(&args, cfg)),
+        Command::Compact(args) => with_config(cli.config.as_deref(), |cfg| run_compact(&args, cfg)),
+        Command::Decompress(args) => {
+            with_config(cli.config.as_deref(), |cfg| run_decompress(&args, cfg))
+        }
+        Command::Purge(args) => with_config(cli.config.as_deref(), |cfg| run_purge(&args, cfg)),
+        Command::Ui(args) => with_config(cli.config.as_deref(), |cfg| tui::run_ui(&args, cfg)),
+    }
+}
+
+fn with_config(config_path: Option<&Path>, f: impl FnOnce(&UserConfig) -> ExitCode) -> ExitCode {
+    let config = match config::load_config(config_path) {
         Ok(c) => c,
         Err(err) => {
             let _ = writeln!(io::stderr(), "error: {err}");
@@ -58,15 +103,53 @@ fn main() -> ExitCode {
             });
         }
     };
+    f(&config)
+}
 
-    match cli.command {
-        Command::Scan(args) => run_scan(&args, &config),
-        Command::Inspect(args) => run_inspect(&args, &config),
-        Command::Compact(args) => run_compact(&args, &config),
-        Command::Decompress(args) => run_decompress(&args, &config),
-        Command::Purge(args) => run_purge(&args, &config),
-        Command::Ui(args) => tui::run_ui(&args, &config),
+fn completions_command() -> clap::Command {
+    // Keep `--config` on root and config-backed subcommands, never on `completions`,
+    // because `clap_complete` still emits `.hide(true)` arguments.
+    let base = Cli::command();
+    let config_arg = base
+        .get_arguments()
+        .find(|a| a.get_id() == "config")
+        .cloned()
+        .map(|a| a.global(false));
+    let mut cmd = base.mut_arg("config", |a| a.global(false));
+    if let Some(cfg) = config_arg {
+        for sub_name in ["scan", "inspect", "compact", "decompress", "purge", "ui"] {
+            cmd = cmd.mut_subcommand(sub_name, |sub| sub.arg(cfg.clone()));
+        }
     }
+    cmd
+}
+
+fn run_completions(args: &CompletionsArgs) -> ExitCode {
+    let mut cmd = completions_command();
+    let mut buf = Vec::new();
+    clap_complete::generate(args.shell, &mut cmd, "siltmark", &mut buf);
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    if let Err(err) = handle.write_all(&buf) {
+        if err.kind() == io::ErrorKind::BrokenPipe {
+            return ExitCode::SUCCESS;
+        }
+        let _ = writeln!(io::stderr(), "error: failed to write completions: {err}");
+        return determine_exit_code(ExitContext {
+            fatal: true,
+            ..ExitContext::default()
+        });
+    }
+    ExitCode::SUCCESS
+}
+
+/// Record non-`BrokenPipe` stdout write errors; return `true` when `fatal` should be set.
+fn report_stdout_write_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::BrokenPipe {
+        return false;
+    }
+    let _ = writeln!(io::stderr(), "error: failed to write output: {err}");
+    true
 }
 
 pub(crate) fn run_scan_with_progress(
@@ -195,17 +278,12 @@ fn run_scan(args: &ScanArgs, config: &UserConfig) -> ExitCode {
     } else {
         output::render_table(&snapshot, &mut handle)
     };
-    if let Err(err) = write_res {
-        let _ = writeln!(io::stderr(), "error: failed to write output: {err}");
-        return determine_exit_code(ExitContext {
-            cancelled: snapshot.cancelled,
-            fatal: true,
-            ..ExitContext::default()
-        });
-    }
-
+    let fatal = write_res
+        .err()
+        .is_some_and(|err| report_stdout_write_error(&err));
     determine_exit_code(ExitContext {
         cancelled: snapshot.cancelled,
+        fatal,
         partial_failure: snapshot.has_partial_failure(),
         ..ExitContext::default()
     })
@@ -262,17 +340,12 @@ fn run_inspect(args: &InspectArgs, config: &UserConfig) -> ExitCode {
     } else {
         output::render_inspect_table(&report, &mut handle)
     };
-    if let Err(err) = write_res {
-        let _ = writeln!(io::stderr(), "error: failed to write output: {err}");
-        return determine_exit_code(ExitContext {
-            cancelled: report.cancelled,
-            fatal: true,
-            ..ExitContext::default()
-        });
-    }
-
+    let fatal = write_res
+        .err()
+        .is_some_and(|err| report_stdout_write_error(&err));
     determine_exit_code(ExitContext {
         cancelled: report.cancelled,
+        fatal,
         partial_failure: report.has_partial_failure(),
         ..ExitContext::default()
     })
@@ -333,7 +406,11 @@ fn build_pool_with_warnings(
 fn run_compact(args: &CompactArgs, config: &UserConfig) -> ExitCode {
     let cancel = setup_cancel();
     let deny_list = build_deny_list(config);
-    let algo = args.algo.or(config.defaults.algo).unwrap_or_default();
+    let algo = args
+        .algo
+        .map(CompressionAlgorithm::from)
+        .or(config.defaults.algo)
+        .unwrap_or_default();
     let recompress = args.recompress || config.defaults.recompress;
     let include_hardlinks = args.include_hardlinks || config.defaults.include_hardlinks;
     let threads = args.threads.or(config.defaults.threads);
@@ -433,8 +510,9 @@ fn run_compact(args: &CompactArgs, config: &UserConfig) -> ExitCode {
     } else {
         output::render_compaction_table("compact", &outcomes, &skipped, cancelled, &mut handle)
     };
-    if let Err(err) = write_res {
-        let _ = writeln!(io::stderr(), "error: failed to write output: {err}");
+    if let Err(err) = write_res
+        && report_stdout_write_error(&err)
+    {
         fatal = true;
     }
 
@@ -549,8 +627,9 @@ fn run_decompress(args: &DecompressArgs, config: &UserConfig) -> ExitCode {
     } else {
         output::render_compaction_table("decompress", &outcomes, &skipped, cancelled, &mut handle)
     };
-    if let Err(err) = write_res {
-        let _ = writeln!(io::stderr(), "error: failed to write output: {err}");
+    if let Err(err) = write_res
+        && report_stdout_write_error(&err)
+    {
         fatal = true;
     }
 
@@ -656,8 +735,9 @@ fn run_purge(args: &PurgeArgs, config: &UserConfig) -> ExitCode {
     } else {
         output::render_purge_table(mode, &outcomes, &skipped, cancelled, &mut handle)
     };
-    if let Err(err) = write_res {
-        let _ = writeln!(io::stderr(), "error: failed to write output: {err}");
+    if let Err(err) = write_res
+        && report_stdout_write_error(&err)
+    {
         fatal = true;
     }
 
@@ -684,16 +764,12 @@ fn render_dry_run(
     } else {
         output::render_plan_table(action, plan, cancelled, &mut handle)
     };
-    if let Err(err) = write_res {
-        let _ = writeln!(io::stderr(), "error: failed to write output: {err}");
-        return determine_exit_code(ExitContext {
-            cancelled,
-            fatal: true,
-            ..ExitContext::default()
-        });
-    }
+    let fatal = write_res
+        .err()
+        .is_some_and(|err| report_stdout_write_error(&err));
     determine_exit_code(ExitContext {
         cancelled,
+        fatal,
         partial_failure,
         ..ExitContext::default()
     })

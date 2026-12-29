@@ -12,7 +12,7 @@ use siltmark_core::{CompressionAlgorithm, Ecosystem};
 )]
 pub struct Cli {
     /// Load user config from an explicit TOML path (defaults to %APPDATA%\siltmark\config.toml)
-    #[arg(long, global = true, value_name = "PATH")]
+    #[arg(long, global = true, value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
     pub config: Option<PathBuf>,
 
     #[command(subcommand)]
@@ -33,11 +33,53 @@ pub enum Command {
     Purge(PurgeArgs),
     /// Launch the interactive terminal UI (read-only until explicit confirmation)
     Ui(UiArgs),
+    /// Generate shell tab-completion scripts (powershell, bash, zsh, fish, elvish)
+    Completions(CompletionsArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[value(rename_all = "lowercase")]
+pub enum AlgoArg {
+    Lzx,
+    Xpress16k,
+    Xpress8k,
+    Xpress4k,
+}
+
+impl From<AlgoArg> for CompressionAlgorithm {
+    fn from(value: AlgoArg) -> Self {
+        match value {
+            AlgoArg::Lzx => Self::Lzx,
+            AlgoArg::Xpress16k => Self::Xpress16k,
+            AlgoArg::Xpress8k => Self::Xpress8k,
+            AlgoArg::Xpress4k => Self::Xpress4k,
+        }
+    }
+}
+
+/// Parsed comma-separated list of target ecosystems (avoids `clap_derive` `Vec<T>` downcast mismatch).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EcosystemList(pub Vec<Ecosystem>);
+
+impl std::ops::Deref for EcosystemList {
+    type Target = [Ecosystem];
+
+    fn deref(&self) -> &[Ecosystem] {
+        &self.0
+    }
+}
+
+#[derive(Debug, clap::Args)]
+pub struct CompletionsArgs {
+    /// Target shell to generate completions for
+    #[arg(value_enum)]
+    pub shell: clap_complete::Shell,
 }
 
 #[derive(Debug, clap::Args)]
 pub struct ScanArgs {
     /// Directories to scan (defaults to '.' in walk mode)
+    #[arg(value_hint = clap::ValueHint::DirPath)]
     pub paths: Vec<PathBuf>,
 
     /// Use elevated raw $MFT scanning (requires Administrator)
@@ -49,21 +91,22 @@ pub struct ScanArgs {
     pub json: bool,
 
     /// Minimum allocated artifact size (e.g., 50MB, 1GiB, 4096B)
-    #[arg(long, value_parser = parse_human_size)]
+    #[arg(long, value_parser = parse_human_size, value_hint = clap::ValueHint::Other)]
     pub min_size: Option<u64>,
 
     /// Minimum project dormancy age (e.g., 7d, 2w, 48h)
-    #[arg(long, value_parser = parse_human_duration_days)]
+    #[arg(long, value_parser = parse_human_duration_days, value_hint = clap::ValueHint::Other)]
     pub min_age: Option<u64>,
 
     /// Comma-separated ecosystem filter (rust,node,python,dotnet,java,cpp,flutter,zig)
-    #[arg(long, value_parser = parse_ecosystem_csv)]
-    pub ecosystem: Option<Vec<Ecosystem>>,
+    #[arg(long, value_parser = parse_ecosystem_csv, value_hint = clap::ValueHint::Other)]
+    pub ecosystem: Option<EcosystemList>,
 }
 
 #[derive(Debug, clap::Args)]
 pub struct InspectArgs {
     /// Directory to inspect (read-only)
+    #[arg(value_hint = clap::ValueHint::DirPath)]
     pub dir: PathBuf,
 
     /// Emit strictly valid `schema_version=1` JSON to stdout
@@ -75,6 +118,7 @@ pub struct InspectArgs {
 #[allow(clippy::struct_excessive_bools)]
 pub struct CompactArgs {
     /// Directories to scan and compact (defaults to '.' in walk mode)
+    #[arg(value_hint = clap::ValueHint::DirPath)]
     pub paths: Vec<PathBuf>,
 
     /// Use elevated raw $MFT scanning (requires Administrator)
@@ -82,20 +126,20 @@ pub struct CompactArgs {
     pub mft: bool,
 
     /// WOF compression algorithm (lzx, xpress16k, xpress8k, xpress4k; defaults to config or lzx)
-    #[arg(long)]
-    pub algo: Option<CompressionAlgorithm>,
+    #[arg(long, value_enum, ignore_case = true)]
+    pub algo: Option<AlgoArg>,
 
     /// Minimum allocated artifact size (e.g., 50MB, 1GiB, 4096B)
-    #[arg(long, value_parser = parse_human_size)]
+    #[arg(long, value_parser = parse_human_size, value_hint = clap::ValueHint::Other)]
     pub min_size: Option<u64>,
 
     /// Minimum project dormancy age (e.g., 7d, 2w, 48h)
-    #[arg(long, value_parser = parse_human_duration_days)]
+    #[arg(long, value_parser = parse_human_duration_days, value_hint = clap::ValueHint::Other)]
     pub min_age: Option<u64>,
 
     /// Comma-separated ecosystem filter (rust,node,python,dotnet,java,cpp,flutter,zig)
-    #[arg(long, value_parser = parse_ecosystem_csv)]
-    pub ecosystem: Option<Vec<Ecosystem>>,
+    #[arg(long, value_parser = parse_ecosystem_csv, value_hint = clap::ValueHint::Other)]
+    pub ecosystem: Option<EcosystemList>,
 
     /// Apply compaction changes (default is dry-run)
     #[arg(long, conflicts_with = "dry_run")]
@@ -106,7 +150,7 @@ pub struct CompactArgs {
     pub dry_run: bool,
 
     /// Worker thread count for parallel compaction
-    #[arg(long, value_parser = parse_positive_threads)]
+    #[arg(long, value_parser = parse_positive_threads, value_hint = clap::ValueHint::Other)]
     pub threads: Option<usize>,
 
     /// Recompress files already WOF-compacted with a different algorithm
@@ -130,6 +174,7 @@ pub struct CompactArgs {
 #[allow(clippy::struct_excessive_bools)]
 pub struct DecompressArgs {
     /// Directories to scan and decompress (defaults to '.' in walk mode)
+    #[arg(value_hint = clap::ValueHint::DirPath)]
     pub paths: Vec<PathBuf>,
 
     /// Use elevated raw $MFT scanning (requires Administrator)
@@ -137,16 +182,16 @@ pub struct DecompressArgs {
     pub mft: bool,
 
     /// Minimum allocated artifact size (e.g., 50MB, 1GiB, 4096B)
-    #[arg(long, value_parser = parse_human_size)]
+    #[arg(long, value_parser = parse_human_size, value_hint = clap::ValueHint::Other)]
     pub min_size: Option<u64>,
 
     /// Minimum project dormancy age (e.g., 7d, 2w, 48h)
-    #[arg(long, value_parser = parse_human_duration_days)]
+    #[arg(long, value_parser = parse_human_duration_days, value_hint = clap::ValueHint::Other)]
     pub min_age: Option<u64>,
 
     /// Comma-separated ecosystem filter (rust,node,python,dotnet,java,cpp,flutter,zig)
-    #[arg(long, value_parser = parse_ecosystem_csv)]
-    pub ecosystem: Option<Vec<Ecosystem>>,
+    #[arg(long, value_parser = parse_ecosystem_csv, value_hint = clap::ValueHint::Other)]
+    pub ecosystem: Option<EcosystemList>,
 
     /// Apply decompression changes (default is dry-run)
     #[arg(long, conflicts_with = "dry_run")]
@@ -157,7 +202,7 @@ pub struct DecompressArgs {
     pub dry_run: bool,
 
     /// Worker thread count for parallel decompression
-    #[arg(long, value_parser = parse_positive_threads)]
+    #[arg(long, value_parser = parse_positive_threads, value_hint = clap::ValueHint::Other)]
     pub threads: Option<usize>,
 
     /// Include artifacts with unknown dormancy when `--min-age` is set
@@ -173,6 +218,7 @@ pub struct DecompressArgs {
 #[allow(clippy::struct_excessive_bools)]
 pub struct PurgeArgs {
     /// Directories to scan and purge (defaults to '.' in walk mode)
+    #[arg(value_hint = clap::ValueHint::DirPath)]
     pub paths: Vec<PathBuf>,
 
     /// Use elevated raw $MFT scanning (requires Administrator)
@@ -188,16 +234,16 @@ pub struct PurgeArgs {
     pub permanent: bool,
 
     /// Minimum allocated artifact size (e.g., 50MB, 1GiB, 4096B)
-    #[arg(long, value_parser = parse_human_size)]
+    #[arg(long, value_parser = parse_human_size, value_hint = clap::ValueHint::Other)]
     pub min_size: Option<u64>,
 
     /// Minimum project dormancy age (e.g., 7d, 2w, 48h)
-    #[arg(long, value_parser = parse_human_duration_days)]
+    #[arg(long, value_parser = parse_human_duration_days, value_hint = clap::ValueHint::Other)]
     pub min_age: Option<u64>,
 
     /// Comma-separated ecosystem filter (rust,node,python,dotnet,java,cpp,flutter,zig)
-    #[arg(long, value_parser = parse_ecosystem_csv)]
-    pub ecosystem: Option<Vec<Ecosystem>>,
+    #[arg(long, value_parser = parse_ecosystem_csv, value_hint = clap::ValueHint::Other)]
+    pub ecosystem: Option<EcosystemList>,
 
     /// Apply purge deletions (default is dry-run)
     #[arg(long, conflicts_with = "dry_run")]
@@ -219,6 +265,7 @@ pub struct PurgeArgs {
 #[derive(Debug, clap::Args)]
 pub struct UiArgs {
     /// Directories to scan (defaults to '.' in walk mode)
+    #[arg(value_hint = clap::ValueHint::DirPath)]
     pub paths: Vec<PathBuf>,
 
     /// Use elevated raw $MFT scanning (requires Administrator)
@@ -226,23 +273,23 @@ pub struct UiArgs {
     pub mft: bool,
 
     /// Minimum allocated artifact size (e.g., 50MB, 1GiB, 4096B)
-    #[arg(long, value_parser = parse_human_size)]
+    #[arg(long, value_parser = parse_human_size, value_hint = clap::ValueHint::Other)]
     pub min_size: Option<u64>,
 
     /// Minimum project dormancy age (e.g., 7d, 2w, 48h)
-    #[arg(long, value_parser = parse_human_duration_days)]
+    #[arg(long, value_parser = parse_human_duration_days, value_hint = clap::ValueHint::Other)]
     pub min_age: Option<u64>,
 
     /// Comma-separated ecosystem filter (rust,node,python,dotnet,java,cpp,flutter,zig)
-    #[arg(long, value_parser = parse_ecosystem_csv)]
-    pub ecosystem: Option<Vec<Ecosystem>>,
+    #[arg(long, value_parser = parse_ecosystem_csv, value_hint = clap::ValueHint::Other)]
+    pub ecosystem: Option<EcosystemList>,
 
     /// Default WOF compression algorithm for TUI compaction (lzx, xpress16k, xpress8k, xpress4k)
-    #[arg(long)]
-    pub algo: Option<CompressionAlgorithm>,
+    #[arg(long, value_enum, ignore_case = true)]
+    pub algo: Option<AlgoArg>,
 
     /// Worker thread count for parallel compaction/decompression
-    #[arg(long, value_parser = parse_positive_threads)]
+    #[arg(long, value_parser = parse_positive_threads, value_hint = clap::ValueHint::Other)]
     pub threads: Option<usize>,
 }
 
@@ -315,7 +362,7 @@ pub fn parse_human_duration_days(raw: &str) -> Result<u64, String> {
     }
 }
 
-pub fn parse_ecosystem_csv(raw: &str) -> Result<Vec<Ecosystem>, String> {
+pub fn parse_ecosystem_csv(raw: &str) -> Result<EcosystemList, String> {
     let mut out = Vec::new();
     for part in raw.split(',') {
         let trimmed = part.trim();
@@ -327,7 +374,7 @@ pub fn parse_ecosystem_csv(raw: &str) -> Result<Vec<Ecosystem>, String> {
     if out.is_empty() {
         return Err("ecosystem filter cannot be empty".to_owned());
     }
-    Ok(out)
+    Ok(EcosystemList(out))
 }
 
 #[cfg(test)]
@@ -360,15 +407,39 @@ mod tests {
     fn parses_ecosystem_csv_aliases() {
         assert_eq!(
             parse_ecosystem_csv("rust,node,flutter,cpp"),
-            Ok(vec![
+            Ok(EcosystemList(vec![
                 Ecosystem::Rust,
                 Ecosystem::JsTs,
                 Ecosystem::DartFlutter,
                 Ecosystem::Cpp
-            ])
+            ]))
         );
         assert!(parse_ecosystem_csv("rust,unknown").is_err());
         assert!(parse_ecosystem_csv(" , ").is_err());
+    }
+
+    #[test]
+    fn cli_definition_passes_clap_debug_assert() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parses_ecosystem_flag_across_all_subcommands() {
+        let expected = Some(EcosystemList(vec![Ecosystem::Rust, Ecosystem::JsTs]));
+        for sub in ["scan", "compact", "decompress", "purge", "ui"] {
+            let cli = Cli::try_parse_from(["siltmark", sub, "--ecosystem", "rust,node"])
+                .unwrap_or_else(|e| panic!("failed to parse '{sub} --ecosystem rust,node': {e}"));
+            let parsed = match cli.command {
+                Command::Scan(a) => a.ecosystem,
+                Command::Compact(a) => a.ecosystem,
+                Command::Decompress(a) => a.ecosystem,
+                Command::Purge(a) => a.ecosystem,
+                Command::Ui(a) => a.ecosystem,
+                other => panic!("unexpected command parsed for '{sub}': {other:?}"),
+            };
+            assert_eq!(parsed, expected, "subcommand={sub}");
+        }
     }
 
     #[test]

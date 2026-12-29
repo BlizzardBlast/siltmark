@@ -243,7 +243,7 @@ pub fn render_json(snapshot: &ScanSnapshot, out: &mut impl Write) -> std::io::Re
         warnings: snapshot.warnings.clone(),
         cancelled: snapshot.cancelled,
     };
-    serde_json::to_writer_pretty(&mut *out, &report).map_err(std::io::Error::other)?;
+    serde_json::to_writer_pretty(&mut *out, &report)?;
     writeln!(out)
 }
 
@@ -317,7 +317,7 @@ pub fn render_inspect_json(report: &DirInspectReport, out: &mut impl Write) -> s
         skipped: map_skip_keys(&report.skipped),
         cancelled: report.cancelled,
     };
-    serde_json::to_writer_pretty(&mut *out, &dto).map_err(std::io::Error::other)?;
+    serde_json::to_writer_pretty(&mut *out, &dto)?;
     writeln!(out)
 }
 
@@ -397,7 +397,7 @@ pub fn render_plan_json(
         warnings: warnings.to_vec(),
         cancelled,
     };
-    serde_json::to_writer_pretty(&mut *out, &dto).map_err(std::io::Error::other)?;
+    serde_json::to_writer_pretty(&mut *out, &dto)?;
     writeln!(out)
 }
 
@@ -473,7 +473,7 @@ pub fn render_compaction_json(
         warnings: warnings.to_vec(),
         cancelled,
     };
-    serde_json::to_writer_pretty(&mut *out, &dto).map_err(std::io::Error::other)?;
+    serde_json::to_writer_pretty(&mut *out, &dto)?;
     writeln!(out)
 }
 
@@ -563,7 +563,7 @@ pub fn render_purge_json(
         warnings: warnings.to_vec(),
         cancelled,
     };
-    serde_json::to_writer_pretty(&mut *out, &dto).map_err(std::io::Error::other)?;
+    serde_json::to_writer_pretty(&mut *out, &dto)?;
     writeln!(out)
 }
 

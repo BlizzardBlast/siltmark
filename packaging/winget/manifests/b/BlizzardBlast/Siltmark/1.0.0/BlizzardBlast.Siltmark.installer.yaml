@@ -1,0 +1,17 @@
+# Created with Siltmark packaging templates
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.10.0.schema.json
+
+PackageIdentifier: BlizzardBlast.Siltmark
+PackageVersion: 1.0.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: siltmark.exe
+    PortableCommandAlias: siltmark
+ReleaseDate: 2026-12-25
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/BlizzardBlast/siltmark/releases/download/v1.0.0/siltmark-v1.0.0-x86_64-pc-windows-msvc.zip
+    InstallerSha256: CF0B2186E8FDEBC405297B33BF9847CD66CCD724509428C514B00265F4CAEB90
+ManifestType: installer
+ManifestVersion: 1.10.0

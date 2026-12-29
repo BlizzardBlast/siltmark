@@ -1,6 +1,6 @@
 # Siltmark — CLI & Configuration Reference
 
-> **Target Platform:** Windows 10/11 (`x86_64-pc-windows-msvc`) only.
+> **Target Platform:** Windows 10/11 (`x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`) only.
 
 ---
 
@@ -53,6 +53,17 @@ Removes build artifacts safely. **Dry-run by default (`INV-01`), defaults to `--
 - `--permanent` — Iterative post-order bottom-up handle-pinned permanent delete, unlinking junctions without descending (`INV-04`, `INV-12`).
 - Also accepts `--mft`, `--min-size`, `--min-age`, `--ecosystem`, `--apply` (conflicts with `--dry-run`), `--dry-run`, `--include-unknown-dormancy`, `--json`.
 
+### `siltmark completions <SHELL>`
+Generates shell tab-completion scripts for `powershell`, `bash`, `zsh`, `fish`, or `elvish` to `stdout`. Runs purely from static CLI metadata and does not read `%APPDATA%\siltmark\config.toml`; passing an explicit `--config <PATH>` is rejected with Exit Code `2`.
+
+```powershell
+# Enable completions in your PowerShell $PROFILE
+siltmark completions powershell | Out-String | Invoke-Expression
+
+# Or write a script file for bash
+siltmark completions bash > ~/.local/share/bash-completion/completions/siltmark
+```
+
 ### `siltmark ui [PATH ...] [OPTIONS]`
 Launches the interactive `ratatui` terminal UI. When `--mft` is set, elevation is checked first (Exit Code `4` without Administrator privileges) before the interactive TTY check (`stdin` and `stdout`; Exit Code `1` cleanly if piped). All mutations require explicit in-UI confirmation, and permanent deletion requires pressing `y` explicitly (`Enter` is rejected).
 
@@ -100,9 +111,9 @@ min_size = "10MiB"              # human size string
 min_age = "14d"                 # human duration string (h, d, w)
 threads = 4                     # >= 1
 ecosystems = ["rust", "node"]   # non-empty array of valid ecosystem names
-recompress = false
-include_hardlinks = false
-include_unknown_dormancy = false
+recompress = false              # applies to compact and ui compaction
+include_hardlinks = false       # applies to compact and ui compaction
+include_unknown_dormancy = false # applies to compact, decompress, and purge planning (not scan/ui)
 
 [safety]
 extra_deny_paths = ['D:\Archive\Keep']

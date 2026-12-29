@@ -26,8 +26,8 @@ use windows::Win32::Storage::FileSystem::{
     FileCompressionInfo, FileDispositionInfo, FileIdInfo, FileStandardInfo, FileStreamInfo,
     FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
     GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, GetVolumePathNameW, OPEN_EXISTING,
-    SetFileInformationByHandle, VOLUME_NAME_DOS, WIN32_FIND_DATAW,
+    GetFinalPathNameByHandleW, GetLongPathNameW, GetVolumeInformationByHandleW, GetVolumePathNameW,
+    OPEN_EXISTING, SetFileInformationByHandle, VOLUME_NAME_DOS, WIN32_FIND_DATAW,
 };
 use windows::core::PCWSTR;
 
@@ -59,10 +59,10 @@ pub const DECOMPRESS_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_STREAM_INFO_BYTES: usize = 1024 * 1024;
 
 /// RAII wrapper around a Win32 `FindFirstFileExW` search handle.
-pub struct FindHandle(HANDLE);
+struct FindHandle(HANDLE);
 
 impl FindHandle {
-    pub fn new(raw: HANDLE) -> Option<Self> {
+    fn new(raw: HANDLE) -> Option<Self> {
         if raw.is_invalid() || raw.0.is_null() {
             None
         } else {
@@ -70,7 +70,7 @@ impl FindHandle {
         }
     }
 
-    pub fn raw(&self) -> HANDLE {
+    fn raw(&self) -> HANDLE {
         self.0
     }
 }
@@ -162,7 +162,7 @@ pub fn to_wide_null(os: &OsStr) -> Vec<u16> {
     wide
 }
 
-pub fn owned_from_raw(raw: HANDLE) -> Option<OwnedHandle> {
+fn owned_from_raw(raw: HANDLE) -> Option<OwnedHandle> {
     if raw == INVALID_HANDLE_VALUE || raw.0.is_null() {
         return None;
     }
@@ -410,6 +410,44 @@ pub fn query_volume_fs_name(handle: &OwnedHandle) -> Result<String, u32> {
     Ok(OsString::from_wide(fs_name.get(..end).unwrap_or(&[]))
         .to_string_lossy()
         .into_owned())
+}
+
+/// Verify that opening `requested` did not traverse an intermediate ancestor reparse point.
+///
+/// `FILE_FLAG_OPEN_REPARSE_POINT` suppresses reparse traversal only on the leaf component;
+/// expanding 8.3 short segments on `requested` via `GetLongPathNameW` (which does not
+/// dereference junctions/symlinks) and comparing against `final_path` detects ancestor
+/// redirection while preserving compatibility with 8.3 caller paths (`INV-04`, `INV-06`).
+pub(crate) fn verify_no_ancestor_reparse(
+    requested: &VerbatimPath,
+    final_path: &VerbatimPath,
+) -> Result<bool, u32> {
+    let wide = to_wide_null(requested.as_os_str());
+    let mut buf = vec![0u16; wide.len().max(260).saturating_add(16)];
+    for _ in 0..8 {
+        #[allow(unsafe_code)]
+        // SAFETY: `wide` is null-terminated; `buf` is writable UTF-16 storage of length `buf.len()`.
+        let len = unsafe { GetLongPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buf)) };
+        if len == 0 {
+            #[allow(unsafe_code)]
+            // SAFETY: Reads the calling thread's last-error code after `GetLongPathNameW` failed.
+            let code = unsafe { GetLastError().0 };
+            return Err(if code == 0 {
+                ERROR_INVALID_FUNCTION.0
+            } else {
+                code
+            });
+        }
+        let needed = len as usize;
+        if needed < buf.len() {
+            let expanded = OsString::from_wide(buf.get(..needed).unwrap_or(&[]));
+            let expected_long =
+                VerbatimPath::from_verbatim_os(&expanded).map_err(|_| ERROR_INVALID_FUNCTION.0)?;
+            return Ok(final_path.eq_ci(&expected_long));
+        }
+        buf.resize(needed.saturating_add(1), 0);
+    }
+    Err(ERROR_INVALID_FUNCTION.0)
 }
 
 fn query_volume_mount_root(path: &VerbatimPath) -> Option<Vec<u16>> {

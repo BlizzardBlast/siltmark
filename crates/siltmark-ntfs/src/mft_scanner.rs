@@ -265,7 +265,7 @@ fn scan_volume_mft(
         });
     };
 
-    let detection = detect_scoped_artifacts(
+    let mut detection = detect_scoped_artifacts(
         root_ref,
         root_path,
         &topology,
@@ -358,11 +358,12 @@ fn scan_volume_mft(
         root_ref,
         &topology.dir_table,
         &detection.blocked_dirs,
-        &detection.resolved_paths,
+        &mut detection.resolved_paths,
         &artifact_ref_to_idx,
         &mut dir_to_artifact,
         &mut ordered_matches,
         deny_list,
+        use_live_usn,
         cancel,
     )?
     else {
@@ -683,11 +684,12 @@ fn aggregate_artifact_files(
     root_ref: u64,
     dir_table: &HashMap<u64, DirNode>,
     blocked_dirs: &HashSet<u64>,
-    resolved_paths: &HashMap<u64, Option<VerbatimPath>>,
+    resolved_paths: &mut HashMap<u64, Option<VerbatimPath>>,
     artifact_ref_to_idx: &HashMap<u64, usize>,
     dir_to_artifact: &mut HashMap<u64, Option<usize>>,
     ordered_matches: &mut [ArtifactMatch],
     deny_list: &SystemDenyList,
+    is_live_volume: bool,
     cancel: &CancellationToken,
 ) -> Result<Option<PassBOutput>, ScanError> {
     let mut ledgers: Vec<HardlinkLedger> = (0..ordered_matches.len())
@@ -721,6 +723,7 @@ fn aggregate_artifact_files(
             // separate directory entry and must increment `file_count` / `hardlinked_file_count`
             // to stay in parity with `WalkDirScanner`. `HardlinkLedger` deduplicates bytes.
             let mut reached_artifacts: Vec<usize> = Vec::new();
+            let mut first_link: Option<(usize, u64, OsString)> = None;
             for link in &links {
                 if let Some(idx) = resolve_dir_artifact(
                     link.parent_reference(),
@@ -743,6 +746,9 @@ fn aggregate_artifact_files(
                             *art.skipped.entry(SkipReason::DeniedSystemPath).or_insert(0) += 1;
                         }
                         continue;
+                    }
+                    if first_link.is_none() {
+                        first_link = Some((idx, link.parent_reference(), link_name));
                     }
                     reached_artifacts.push(idx);
                 }
@@ -773,6 +779,11 @@ fn aggregate_artifact_files(
                 continue;
             }
 
+            let identity = FileIdentity {
+                volume: volume_id,
+                file_id: FileId(file.file_id().as_u128()),
+            };
+
             let allocated_bytes = if is_reparse && win32::is_wof_tag(fa.reparse_tag) {
                 if let Some((wof_size, wof_resident)) = fa.wof_compressed {
                     if wof_resident {
@@ -798,15 +809,22 @@ fn aggregate_artifact_files(
                         }),
                     Err(_) => round_up_cluster(fa.logical_bytes, cluster_size),
                 }
+            } else if is_live_volume
+                && win32::is_ntfs_compressed(fa.attrs)
+                && let Some((art_idx, parent_ref, link_name)) = first_link
+                && let Some(parent_path) = resolve_dir_path(parent_ref, dir_table, resolved_paths)
+                && let Ok(file_path) = parent_path.join_segment(&link_name)
+                && let Some(approved_root) = ordered_matches.get(art_idx).map(|m| &m.path)
+                && let Ok(Some(stats)) =
+                    win32::inspect_file_pinned(&file_path, volume_id, approved_root, deny_list)
+                && stats.file_id == identity.file_id
+            {
+                stats.allocated_bytes
             } else {
                 round_up_cluster(fa.logical_bytes, cluster_size)
             };
 
             let link_count = u32::try_from(links.len()).unwrap_or(u32::MAX);
-            let identity = FileIdentity {
-                volume: volume_id,
-                file_id: FileId(file.file_id().as_u128()),
-            };
 
             for &idx in &reached_artifacts {
                 if let (Some(art), Some(ledger), Some(shared_list), Some(mtime_slot)) = (

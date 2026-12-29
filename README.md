@@ -2,7 +2,9 @@
 
 Windows-native Rust CLI & interactive TUI for discovering, scoring, transparently compacting (via Windows Overlay Filter `WOF`), and safely purging developer build artifacts on NTFS volumes.
 
-> **Target Platform:** Windows 10/11 (`x86_64-pc-windows-msvc`) only.
+> **Target Platform:** Windows 10/11 (`x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`) only.
+
+![Siltmark Interactive TUI](docs/assets/tui-preview.svg)
 
 ---
 
@@ -34,11 +36,45 @@ Every rule requires project-marker verification to avoid false positives on gene
 
 ## Install & Build
 
-Download the latest `siltmark-v*-x86_64-pc-windows-msvc.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/BlizzardBlast/siltmark/releases), or build from source with Rust 1.88+ (`x86_64-pc-windows-msvc`):
+### GitHub Releases (x64 & ARM64)
+Download `siltmark-v*-x86_64-pc-windows-msvc.zip` (or `aarch64-pc-windows-msvc.zip` from `v1.1.0` onward) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/BlizzardBlast/siltmark/releases). Release binaries are currently unsigned open-source builds; verify `SHA256SUMS.txt` before running (see [SECURITY.md](SECURITY.md)).
+
+### Scoop
+```powershell
+scoop install https://raw.githubusercontent.com/BlizzardBlast/siltmark/main/packaging/scoop/siltmark.json
+```
+
+### WinGet
+Manifests targeting `microsoft/winget-pkgs` (`BlizzardBlast.Siltmark`) live under `packaging/winget/manifests/b/BlizzardBlast/Siltmark/`. Once published to the community repository, install with:
+
+```powershell
+winget install BlizzardBlast.Siltmark
+```
+
+### Cargo / `cargo-binstall`
+Build from source with Rust 1.88+:
 
 ```powershell
 cargo build --release --locked -p siltmark-cli
 # Binary: target\release\siltmark.exe
+```
+
+Once published to crates.io (see [packaging/README.md](packaging/README.md)):
+
+```powershell
+cargo binstall siltmark-cli
+# or: cargo install siltmark-cli
+```
+
+---
+
+## Shell Completions
+
+Generate tab-completion scripts for `powershell`, `bash`, `zsh`, `fish`, or `elvish`:
+
+```powershell
+# Add to your PowerShell $PROFILE:
+siltmark completions powershell | Out-String | Invoke-Expression
 ```
 
 ---
@@ -99,6 +135,8 @@ Browse, sort (`s`), filter by ecosystem (`f`), cycle WOF algorithms (`c`), inspe
 - [Benchmarks](docs/BENCHMARKS.md)
 - [Test Strategy](docs/TEST_STRATEGY.md)
 - [Product Requirements](docs/PRD.md)
+- [Packaging & Distribution](packaging/README.md)
+- [Security Policy](SECURITY.md)
 - [Changelog](CHANGELOG.md)
 
 ## Verification & License
