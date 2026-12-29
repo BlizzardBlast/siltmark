@@ -41,29 +41,29 @@ Download `siltmark-v*-x86_64-pc-windows-msvc.zip` (or `aarch64-pc-windows-msvc.z
 
 ### Scoop
 ```powershell
-scoop install https://raw.githubusercontent.com/BlizzardBlast/siltmark/main/packaging/scoop/siltmark.json
+scoop bucket add blizzardblast https://github.com/BlizzardBlast/scoop-bucket
+scoop install siltmark
 ```
 
 ### WinGet
-Manifests targeting `microsoft/winget-pkgs` (`BlizzardBlast.Siltmark`) live under `packaging/winget/manifests/b/BlizzardBlast/Siltmark/`. Once published to the community repository, install with:
+Manifests for `BlizzardBlast.Siltmark` (`1.1.0`, `x64` and `arm64`) have been submitted to `microsoft/winget-pkgs` ([PR #520782](https://github.com/microsoft/winget-pkgs/pull/520782)). Once merged, install with:
 
 ```powershell
 winget install BlizzardBlast.Siltmark
 ```
 
 ### Cargo / `cargo-binstall`
-Build from source with Rust 1.88+:
+```powershell
+cargo binstall siltmark-cli   # fast prebuilt binary from GitHub Releases
+# or build from source:
+cargo install siltmark-cli
+```
+
+Or build from a local checkout with Rust 1.88+:
 
 ```powershell
 cargo build --release --locked -p siltmark-cli
 # Binary: target\release\siltmark.exe
-```
-
-Once published to crates.io (see [packaging/README.md](packaging/README.md)):
-
-```powershell
-cargo binstall siltmark-cli
-# or: cargo install siltmark-cli
 ```
 
 ---
