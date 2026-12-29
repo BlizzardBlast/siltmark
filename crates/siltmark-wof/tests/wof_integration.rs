@@ -608,6 +608,67 @@ fn purge_trash_refuses_artifact_containing_denied_prefix() {
 }
 
 #[test]
+fn rejects_ancestor_junction_redirection_across_wof_and_purge() {
+    use std::process::Command;
+
+    let tmp = TestTempDir::new("ancestor_junc");
+    let external_dir = tmp.0.join("external_dir");
+    let external_target = external_dir.join("target");
+    fs::create_dir_all(&external_target).unwrap();
+    let precious = external_target.join("precious.txt");
+    let original_bytes = vec![0u8; 64 * 1024];
+    fs::write(&precious, &original_bytes).unwrap();
+
+    let parent_junc = tmp.0.join("parent_junc");
+    let status = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&parent_junc)
+        .arg(&external_dir)
+        .status()
+        .unwrap();
+    assert!(status.success(), "mklink /J failed with status: {status:?}");
+
+    let redirected = TestTempDir::verbatim(&parent_junc.join("target"));
+    let cancel = CancellationToken::new();
+    let wof = WofCompactionBackend::default();
+    let purge = Win32PurgeBackend::default();
+
+    assert!(matches!(
+        wof.inspect_dir(&redirected, &cancel),
+        Err(CompactionError::Skipped(SkipReason::ReparsePoint))
+    ));
+    assert!(matches!(
+        wof.compact_dir(
+            &redirected,
+            CompressionAlgorithm::Lzx,
+            false,
+            false,
+            None,
+            &cancel
+        ),
+        Err(CompactionError::Skipped(SkipReason::ReparsePoint))
+    ));
+    assert!(matches!(
+        wof.decompress_dir(&redirected, None, &cancel),
+        Err(CompactionError::Skipped(SkipReason::ReparsePoint))
+    ));
+    assert!(matches!(
+        purge.purge_dir_detailed(&redirected, PurgeMode::Trash, &cancel),
+        Err(PurgeError::Skipped(SkipReason::ReparsePoint))
+    ));
+    assert!(matches!(
+        purge.purge_dir_detailed(&redirected, PurgeMode::Permanent, &cancel),
+        Err(PurgeError::Skipped(SkipReason::ReparsePoint))
+    ));
+
+    assert_eq!(fs::read(&precious).unwrap(), original_bytes);
+    let report = wof
+        .inspect_dir(&TestTempDir::verbatim(&external_target), &cancel)
+        .unwrap();
+    assert_eq!(report.wof_compressed_files, 0);
+}
+
+#[test]
 fn parallel_hardlink_compact_and_decompress_do_not_self_lock() {
     let tmp = TestTempDir::new("hl_parallel");
     let dir = tmp.0.join("artifact");

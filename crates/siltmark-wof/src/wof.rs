@@ -398,6 +398,11 @@ impl WofCompactionBackend {
             return Err(CompactionError::Skipped(SkipReason::IoError));
         }
         let final_path = win32_fs::final_path_by_handle(&handle).map_err(code_to_compaction_err)?;
+        if !win32_fs::verify_no_ancestor_reparse(dir, &final_path)
+            .map_err(code_to_compaction_err)?
+        {
+            return Err(CompactionError::Skipped(SkipReason::ReparsePoint));
+        }
         let effective_deny = win32_fs::effective_deny_list(&self.deny_list, &[dir, &final_path]);
         if for_mutation {
             if effective_deny.is_forbidden_artifact_root(&final_path) {

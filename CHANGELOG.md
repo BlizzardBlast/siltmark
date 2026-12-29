@@ -18,6 +18,7 @@ Polish, ARM64 Windows support, and package-manager distribution.
 
 ### Fixed
 - **CLI `--ecosystem <CSV>` Crash:** Wrapped the parsed ecosystem filter in `EcosystemList` so `clap` 4 uses `ArgAction::Set` / `remove_one` instead of downcasting `Vec<Ecosystem>` as `Ecosystem`, fixing unconditional panics across `scan`, `compact`, `decompress`, `purge`, and `ui` (and repeatable `*--ecosystem=` completion output in `zsh`).
+- **Ancestor-Reparse Root Check (`INV-04`/`INV-06`):** Verified `final_path` matches `GetLongPathNameW`-expanded target paths in `WofCompactionBackend::validate_target_dir` and `Win32PurgeBackend::purge_dir_detailed` so intermediate ancestor junctions cannot redirect WOF or purge operations outside the approved path.
 
 ## [1.0.0] - 2026-12-25
 

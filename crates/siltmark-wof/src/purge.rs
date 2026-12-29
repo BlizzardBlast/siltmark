@@ -275,6 +275,9 @@ impl Win32PurgeBackend {
         }
 
         let final_path = win32_fs::final_path_by_handle(&handle).map_err(code_to_purge_err)?;
+        if !win32_fs::verify_no_ancestor_reparse(path, &final_path).map_err(code_to_purge_err)? {
+            return Err(PurgeError::Skipped(SkipReason::ReparsePoint));
+        }
         let effective_deny = win32_fs::effective_deny_list(&self.deny_list, &[path, &final_path]);
         if effective_deny.is_forbidden_artifact_root(&final_path) {
             return Err(PurgeError::Skipped(SkipReason::DeniedSystemPath));

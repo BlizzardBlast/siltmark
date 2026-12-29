@@ -111,9 +111,9 @@ min_size = "10MiB"              # human size string
 min_age = "14d"                 # human duration string (h, d, w)
 threads = 4                     # >= 1
 ecosystems = ["rust", "node"]   # non-empty array of valid ecosystem names
-recompress = false
-include_hardlinks = false
-include_unknown_dormancy = false
+recompress = false              # applies to compact and ui compaction
+include_hardlinks = false       # applies to compact and ui compaction
+include_unknown_dormancy = false # applies to compact, decompress, and purge planning (not scan/ui)
 
 [safety]
 extra_deny_paths = ['D:\Archive\Keep']

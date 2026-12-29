@@ -173,6 +173,10 @@ pub fn is_sparse(attrs: u32) -> bool {
     attrs & FILE_ATTRIBUTE_SPARSE_FILE.0 != 0
 }
 
+pub fn is_ntfs_compressed(attrs: u32) -> bool {
+    attrs & FILE_ATTRIBUTE_COMPRESSED.0 != 0
+}
+
 fn full_path_name_wide(path: &Path) -> Result<Vec<u16>, ScanError> {
     if path.as_os_str().encode_wide().any(|u| u == 0) {
         return Err(ScanError::InvalidPath {
