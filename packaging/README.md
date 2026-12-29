@@ -1,38 +1,26 @@
 # Packaging & Distribution Guide
 
-This directory contains ready-to-use package-manager manifests targeting the live `v1.0.0` GitHub Release. Starting with `v1.1.0`, `.github/workflows/release.yml` publishes both `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` archives with a unified `SHA256SUMS.txt`.
+This directory mirrors the live `v1.1.0` package-manager manifests (`x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`, verified against `SHA256SUMS.txt`).
 
-## 1. Scoop
+## 1. Scoop (`BlizzardBlast/scoop-bucket`)
 
-Install directly from this repository's manifest:
+Install via the dedicated [BlizzardBlast/scoop-bucket](https://github.com/BlizzardBlast/scoop-bucket) repository (configured with `64bit` + `arm64` and Scoop's `excavator` auto-updates):
 
 ```powershell
-scoop install https://raw.githubusercontent.com/BlizzardBlast/siltmark/main/packaging/scoop/siltmark.json
+scoop bucket add blizzardblast https://github.com/BlizzardBlast/scoop-bucket
+scoop install siltmark
 ```
 
-### Optional: Dedicated Scoop Bucket (`BlizzardBlast/scoop-bucket`)
-1. Create a public GitHub repository named `BlizzardBlast/scoop-bucket` using the official [ScoopInstaller/BucketTemplate](https://github.com/ScoopInstaller/BucketTemplate).
-2. Copy `packaging/scoop/siltmark.json` to `bucket/siltmark.json`.
-3. Enable GitHub Actions in the bucket repo so Scoop's built-in `excavator` workflow automatically runs `checkver` and `autoupdate` against GitHub Releases and `SHA256SUMS.txt`. Note: Scoop's `autoupdate` only updates architecture keys already present under top-level `architecture`, so add top-level `architecture.arm64` and `autoupdate.architecture.arm64` together once `v1.1.0` ships.
-4. Users can then run:
-   ```powershell
-   scoop bucket add blizzardblast https://github.com/BlizzardBlast/scoop-bucket
-   scoop install siltmark
-   ```
+`packaging/scoop/siltmark.json` in this repository mirrors `bucket/siltmark.json`.
 
 ## 2. WinGet (`microsoft/winget-pkgs`)
 
-The manifests under `packaging/winget/manifests/b/BlizzardBlast/Siltmark/1.0.0/` follow WinGet schema `1.10.0` and use `InstallerType: zip` with `NestedInstallerType: portable`.
+The manifests under `packaging/winget/manifests/b/BlizzardBlast/Siltmark/1.1.0/` follow WinGet schema `1.10.0` (`InstallerType: zip`, `NestedInstallerType: portable`, `x64` + `arm64`) and were submitted as [microsoft/winget-pkgs#520782](https://github.com/microsoft/winget-pkgs/pull/520782).
 
 ### Validate locally
 ```powershell
-winget validate --manifest packaging\winget\manifests\b\BlizzardBlast\Siltmark\1.0.0
+winget validate --manifest packaging\winget\manifests\b\BlizzardBlast\Siltmark\1.1.0
 ```
-
-### Initial submission (manual one-time PR)
-1. Fork `microsoft/winget-pkgs` on GitHub.
-2. Copy `packaging/winget/manifests/b/BlizzardBlast/Siltmark/1.0.0/` into the same path inside your fork (or run `komac new BlizzardBlast.Siltmark --version 1.1.0 --urls <x64-zip> <arm64-zip> --submit`).
-3. Open a pull request against `microsoft/winget-pkgs` and wait for automated validation and merge.
 
 ### Automated updates on every `v*` tag
 Once `BlizzardBlast.Siltmark` exists in `microsoft/winget-pkgs`:
